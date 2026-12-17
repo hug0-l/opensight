@@ -4,6 +4,7 @@ pub mod engine;
 pub mod image;
 pub mod mpegts;
 pub mod mp4;
+pub mod timecode;
 pub mod wav;
 pub mod ws;
 pub use ebml::{probe_ebml, MkvInfo};
