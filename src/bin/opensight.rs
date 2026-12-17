@@ -1,10 +1,54 @@
-//! OpenSight CLI — MVP: `inspect <file>`, `engine [--open <file>]`, `version`.
+//! OpenSight CLI — inspect (MP4/WAV/MPEG-TS), Engine REPL, and WebSocket server.
 use std::io::{self, BufRead, Write};
+use std::net::TcpListener;
 use std::process::ExitCode;
 
 use opensight_engine::engine::VERSION;
-use opensight_engine::{probe_mp4, Engine};
-use serde_json::json;
+use opensight_engine::{mpegts, mp4, wav, ws, Engine};
+use serde_json::{json, Value};
+
+fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
+    if let Ok(info) = mp4::probe_mp4(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "ISO-BMFF",
+            "path": path,
+            "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
+            "size": bytes.len(),
+            "major brand": info.major_brand,
+            "compatible brands": info.compatible_brands,
+            "timescale": info.timescale,
+            "duration": info.duration,
+            "estimated duration": info.duration_millis,
+            "video track count": info.video_tracks,
+            "audio track count": info.audio_tracks,
+            "subtitle track count": info.subtitle_tracks,
+        }));
+    }
+    if let Ok(info) = wav::probe_wav(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "WAV",
+            "path": path,
+            "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
+            "size": bytes.len(),
+            "format tag": info.format_tag, "channels": info.channels,
+            "sample rate": info.sample_rate, "bits per sample": info.bits_per_sample,
+            "data bytes": info.data_bytes, "estimated duration": info.duration_millis,
+            "video track count": 0, "audio track count": 1, "subtitle track count": 0,
+        }));
+    }
+    if let Ok(info) = mpegts::probe_ts(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "MPEG-TS",
+            "path": path,
+            "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
+            "size": bytes.len(),
+            "packets": info.packets, "programs": info.programs,
+            "video track count": info.video_streams,
+            "audio track count": info.audio_streams, "subtitle track count": 0,
+        }));
+    }
+    Err("unrecognised or malformed media".into())
+}
 
 fn cmd_inspect(path: &str) -> ExitCode {
     let bytes = match std::fs::read(path) {
@@ -14,27 +58,13 @@ fn cmd_inspect(path: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match probe_mp4(&bytes) {
-        Ok(info) => {
-            let out = json!({
-                "kind": "container properties",
-                "path": path,
-                "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
-                "size": bytes.len(),
-                "major brand": info.major_brand,
-                "compatible brands": info.compatible_brands,
-                "timescale": info.timescale,
-                "duration": info.duration,
-                "estimated duration": info.duration_millis,
-                "video track count": info.video_tracks,
-                "audio track count": info.audio_tracks,
-                "subtitle track count": info.subtitle_tracks,
-            });
-            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    match inspect_json(path, &bytes) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("opensight: unsupported or malformed media ({path}): {e}");
+            eprintln!("opensight: {e} ({path})");
             ExitCode::from(3)
         }
     }
@@ -55,11 +85,38 @@ fn cmd_engine(open: Option<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_serve(port: &str, path: &str) -> ExitCode {
+    let port_num: u16 = match port.parse() {
+        Ok(p) if p > 1023 => p,
+        _ => {
+            eprintln!("opensight: port must be an integer > 1023");
+            return ExitCode::from(64);
+        }
+    };
+    let mut eng = Engine::new();
+    let replies = eng.handle_text(&format!("start server {port_num} {path}"));
+    if let Some(first) = replies.first() {
+        eprintln!("opensight: {first}");
+        return ExitCode::from(5);
+    }
+    let listener = match TcpListener::bind(("127.0.0.1", port_num)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("opensight: cannot bind 127.0.0.1:{port_num}: {e}");
+            return ExitCode::from(6);
+        }
+    };
+    eprintln!("opensight: WebSocket Engine listening on ws://127.0.0.1:{port_num} (Ctrl+C to stop)");
+    let _ = ws::serve(&mut eng, listener);
+    ExitCode::SUCCESS
+}
+
 fn usage() {
     eprintln!("opensight {VERSION}");
     eprintln!("usage:");
-    eprintln!("  opensight inspect <file.mp4|mov>        probe container/stream info as JSON");
-    eprintln!("  opensight engine [--open <file>]        line-oriented Engine protocol REPL (stdin)");
+    eprintln!("  opensight inspect <file>                 probe MP4/MOV, WAV or MPEG-TS as JSON");
+    eprintln!("  opensight engine [--open <file>]         line-oriented Engine protocol REPL (stdin)");
+    eprintln!("  opensight serve <port> <file>            WebSocket Engine server on 127.0.0.1:<port>");
     eprintln!("  opensight version");
 }
 
@@ -90,6 +147,13 @@ fn main() -> ExitCode {
                 cmd_engine(None)
             }
         }
+        Some("serve") => match (args.get(1), args.get(2)) {
+            (Some(port), Some(p)) => cmd_serve(port, p),
+            _ => {
+                usage();
+                ExitCode::from(64)
+            }
+        },
         _ => {
             usage();
             ExitCode::from(64)
