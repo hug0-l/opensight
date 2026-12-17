@@ -1,0 +1,17 @@
+[package]
+name = "opensight-engine"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "OpenSight: clean-room media player/inspector/converter engine (Switch-class)"
+
+[lib]
+name = "opensight_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "opensight-engine"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"
