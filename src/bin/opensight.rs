@@ -4,7 +4,7 @@ use std::net::TcpListener;
 use std::process::ExitCode;
 
 use opensight_engine::engine::VERSION;
-use opensight_engine::{mpegts, mp4, wav, ws, Engine};
+use opensight_engine::{ebml, image, mpegts, mp4, wav, ws, Engine};
 use serde_json::{json, Value};
 
 fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
@@ -45,6 +45,27 @@ fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
             "packets": info.packets, "programs": info.programs,
             "video track count": info.video_streams,
             "audio track count": info.audio_streams, "subtitle track count": 0,
+        }));
+    }
+    if let Ok(info) = ebml::probe_ebml(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "Matroska",
+            "path": path,
+            "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
+            "size": bytes.len(),
+            "doc type": info.doc_type, "timecode scale": info.timecode_scale,
+            "duration": info.duration_units, "estimated duration": info.duration_millis,
+            "video track count": info.video_tracks,
+            "audio track count": info.audio_tracks,
+            "subtitle track count": info.subtitle_tracks,
+        }));
+    }
+    if let Ok(img) = image::probe_image(bytes) {
+        return Ok(json!({
+            "kind": "image properties", "format": img.format,
+            "path": path,
+            "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
+            "size": bytes.len(), "width": img.width, "height": img.height,
         }));
     }
     Err("unrecognised or malformed media".into())
