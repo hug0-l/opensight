@@ -4,7 +4,7 @@ use std::net::TcpListener;
 use std::process::ExitCode;
 
 use opensight_engine::engine::VERSION;
-use opensight_engine::{ebml, image, mpegts, mp4, wav, ws, Engine};
+use opensight_engine::{avi, ebml, image, mpegts, mp4, wav, ws, Engine};
 use serde_json::{json, Value};
 
 fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
@@ -45,6 +45,21 @@ fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
             "packets": info.packets, "programs": info.programs,
             "video track count": info.video_streams,
             "audio track count": info.audio_streams, "subtitle track count": 0,
+        }));
+    }
+    if let Ok(info) = avi::probe_avi(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "AVI",
+            "path": path,
+            "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
+            "size": bytes.len(),
+            "width": info.width, "height": info.height,
+            "microseconds per frame": info.microseconds_per_frame,
+            "total frames": info.total_frames,
+            "estimated duration": info.duration_millis,
+            "video track count": info.video_streams,
+            "audio track count": info.audio_streams,
+            "subtitle track count": info.text_streams,
         }));
     }
     if let Ok(info) = ebml::probe_ebml(bytes) {

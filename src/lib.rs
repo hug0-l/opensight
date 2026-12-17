@@ -1,4 +1,5 @@
 //! OpenSight engine crate: clean-room reimplementation of the Switch-class media engine.
+pub mod avi;
 pub mod ebml;
 pub mod engine;
 pub mod image;
