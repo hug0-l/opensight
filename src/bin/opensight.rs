@@ -106,6 +106,34 @@ fn cmd_engine(open: Option<String>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_trim_audio(input: &str, output: &str, start_ms: u64, end_ms: u64) -> ExitCode {
+    let bytes = match std::fs::read(input) {
+        Ok(b) => b,
+        Err(e) => { eprintln!("opensight: cannot read {input}: {e}"); return ExitCode::from(2); }
+    };
+    match wav::trim_wav(&bytes, start_ms, end_ms) {
+        Ok(trimmed) => {
+            if let Err(e) = std::fs::write(output, &trimmed) {
+                eprintln!("opensight: cannot write {output}: {e}");
+                return ExitCode::from(2);
+            }
+            // report what was written by re-probing
+            match wav::probe_wav(&trimmed) {
+                Ok(info) => println!("{}", serde_json::to_string_pretty(&json!({
+                    "kind": "wav trim", "input": input, "output": output,
+                    "start_ms": start_ms, "end_ms": end_ms,
+                    "duration_millis": info.duration_millis,
+                    "data_bytes": info.data_bytes, "channels": info.channels,
+                    "sample rate": info.sample_rate, "bits per sample": info.bits_per_sample,
+                })).unwrap_or_default()),
+                Err(e) => eprintln!("opensight: wrote {output} but probe failed: {e}"),
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => { eprintln!("opensight: trim failed: {e}"); ExitCode::from(3) }
+    }
+}
+
 fn cmd_serve(port: &str, path: &str) -> ExitCode {
     let port_num: u16 = match port.parse() {
         Ok(p) if p > 1023 => p,
@@ -137,6 +165,7 @@ fn usage() {
     eprintln!("usage:");
     eprintln!("  opensight inspect <file>                 probe MP4/MOV, WAV or MPEG-TS as JSON");
     eprintln!("  opensight engine [--open <file>]         line-oriented Engine protocol REPL (stdin)");
+    eprintln!("  opensight trim-audio <in> <out> <ms> <ms> trim a PCM WAV to [start,end) (end 0 = EOF)");
     eprintln!("  opensight serve <port> <file>            WebSocket Engine server on 127.0.0.1:<port>");
     eprintln!("  opensight version");
 }
@@ -168,6 +197,13 @@ fn main() -> ExitCode {
                 cmd_engine(None)
             }
         }
+        Some("trim-audio") => match (args.get(1), args.get(2), args.get(3), args.get(4)) {
+            (Some(i), Some(o), Some(s), Some(e)) => match (s.parse::<u64>(), e.parse::<u64>()) {
+                (Ok(start), Ok(end)) => cmd_trim_audio(i, o, start, end),
+                _ => { usage(); ExitCode::from(64) }
+            },
+            _ => { usage(); ExitCode::from(64) }
+        },
         Some("serve") => match (args.get(1), args.get(2)) {
             (Some(port), Some(p)) => cmd_serve(port, p),
             _ => {

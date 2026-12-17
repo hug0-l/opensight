@@ -27,6 +27,56 @@ fn wav_probe_basic() {
     assert!(wav::probe_wav(b"not a wav").is_err());
 }
 
+fn make_wav_ramp(seconds: u32) -> Vec<u8> {
+    let sr = 48000u32;
+    let ch = 2u16;
+    let frames = sr * seconds;
+    let data_len = frames * ch as u32 * 2;
+    let mut d = Vec::new();
+    d.extend_from_slice(b"RIFF");
+    d.extend_from_slice(&(36 + data_len).to_le_bytes());
+    d.extend_from_slice(b"WAVE");
+    d.extend_from_slice(b"fmt ");
+    d.extend_from_slice(&16u32.to_le_bytes());
+    d.extend_from_slice(&1u16.to_le_bytes());
+    d.extend_from_slice(&ch.to_le_bytes());
+    d.extend_from_slice(&sr.to_le_bytes());
+    d.extend_from_slice(&(sr * ch as u32 * 2).to_le_bytes());
+    d.extend_from_slice(&(ch * 2).to_le_bytes());
+    d.extend_from_slice(&16u16.to_le_bytes());
+    d.extend_from_slice(b"data");
+    d.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..frames {
+        let l = (i % 32000) as i16;
+        let r = -l;
+        d.extend_from_slice(&l.to_le_bytes());
+        d.extend_from_slice(&r.to_le_bytes());
+    }
+    d
+}
+
+#[test]
+fn wav_trim_slices_pcm() {
+    let wav = make_wav_ramp(1);
+    let trimmed = wav::trim_wav(&wav, 250, 750).unwrap();
+    let info = wav::probe_wav(&trimmed).unwrap();
+    assert_eq!(info.duration_millis, 500);
+    assert_eq!(info.data_bytes, 48000 * 2 * 2 / 2); // 0.5 s stereo 16-bit
+    // first frame of the trimmed file == original frame at 0.25 s (frame 12000)
+    let orig_frame = 12000u32;
+    let expected_l = (orig_frame % 32000) as i16;
+    let first = &trimmed[trimmed.len() - info.data_bytes as usize..][..4];
+    assert_eq!(i16::from_le_bytes([first[0], first[1]]), expected_l);
+    assert_eq!(i16::from_le_bytes([first[2], first[3]]), -expected_l);
+    // end 0 = to EOF
+    let all = wav::trim_wav(&wav, 0, 0).unwrap();
+    assert_eq!(wav::probe_wav(&all).unwrap().duration_millis, 1000);
+    // invalid range
+    assert!(wav::trim_wav(&wav, 800, 200).is_err());
+    assert!(wav::trim_wav(&wav, 2000, 3000).is_err());
+    assert!(wav::trim_wav(b"nope", 0, 100).is_err());
+}
+
 #[test]
 fn ws_crypto_vectors() {
     // RFC 6455 §1.3 example
