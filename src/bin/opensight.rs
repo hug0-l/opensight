@@ -156,7 +156,8 @@ fn cmd_serve(port: &str, path: &str) -> ExitCode {
         }
     };
     eprintln!("opensight: WebSocket Engine listening on ws://127.0.0.1:{port_num} (Ctrl+C to stop)");
-    let _ = ws::serve(&mut eng, listener);
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(eng));
+    let _ = ws::serve_shared(shared, listener);
     ExitCode::SUCCESS
 }
 

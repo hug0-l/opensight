@@ -1,6 +1,7 @@
 //! Minimal std-only WebSocket server (RFC 6455, text frames) for the OpenSight Engine.
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 
 use crate::Engine;
 
@@ -160,17 +161,9 @@ pub fn write_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Re
 
 /// Handle one client connection: upgrade, then answer text frames via Engine::handle_text.
 pub fn handle_connection(stream: &mut TcpStream, engine: &mut Engine) -> io::Result<()> {
-    let req = read_http_request(stream)?;
-    let Some(_key) = header_value(&req, "Sec-WebSocket-Key") else {
-        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+    if !upgrade(stream)? {
         return Ok(());
-    };
-    let accept = accept_key(&_key);
-    let resp = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-    );
-    stream.write_all(resp.as_bytes())?;
-    stream.flush()?;
+    }
     loop {
         let (opcode, payload) = match read_frame(stream) {
             Ok(f) => f,
@@ -202,6 +195,68 @@ pub fn serve(engine: &mut Engine, listener: TcpListener) -> io::Result<()> {
         match incoming {
             Ok(mut stream) => {
                 let _ = handle_connection(&mut stream, engine);
+            }
+            Err(_) => continue,
+        }
+    }
+    Ok(())
+}
+
+fn upgrade(stream: &mut TcpStream) -> io::Result<bool> {
+    let req = read_http_request(stream)?;
+    let Some(key) = header_value(&req, "Sec-WebSocket-Key") else {
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+        return Ok(false);
+    };
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
+        accept_key(&key)
+    );
+    stream.write_all(resp.as_bytes())?;
+    stream.flush()?;
+    Ok(true)
+}
+
+/// Multi-client variant: the Engine is locked per message, each connection runs on its own thread.
+pub fn handle_connection_locked(stream: &mut TcpStream, engine: &Mutex<Engine>) -> io::Result<()> {
+    if !upgrade(stream)? {
+        return Ok(());
+    }
+    loop {
+        let (opcode, payload) = match read_frame(stream) {
+            Ok(f) => f,
+            Err(_) => break,
+        };
+        match opcode {
+            0x1 => {
+                let text = String::from_utf8_lossy(&payload).into_owned();
+                let replies = engine.lock().map(|mut e| e.handle_text(&text)).unwrap_or_default();
+                for reply in replies {
+                    write_frame(stream, 0x1, reply.as_bytes())?;
+                }
+            }
+            0x8 => {
+                let _ = write_frame(stream, 0x8, &[]);
+                break;
+            }
+            0x9 => {
+                write_frame(stream, 0xA, &payload)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Serve Engine to many concurrent WebSocket clients (one thread per connection).
+pub fn serve_shared(engine: Arc<Mutex<Engine>>, listener: TcpListener) -> io::Result<()> {
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(mut stream) => {
+                let eng = Arc::clone(&engine);
+                std::thread::spawn(move || {
+                    let _ = handle_connection_locked(&mut stream, &eng);
+                });
             }
             Err(_) => continue,
         }

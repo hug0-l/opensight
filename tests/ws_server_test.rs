@@ -69,6 +69,72 @@ fn send_client_text(s: &mut TcpStream, text: &str) {
     s.write_all(&frame).unwrap();
 }
 
+fn handshake(port: u16) -> TcpStream {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    s.write_all(req.as_bytes()).unwrap();
+    let mut resp = Vec::new();
+    let mut buf = [0u8; 1];
+    while !resp.ends_with(b"\r\n\r\n") {
+        s.read_exact(&mut buf).unwrap();
+        resp.push(buf[0]);
+    }
+    assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101"));
+    s
+}
+
+fn spawn_server(port: u16, file: &std::path::Path) -> std::process::Child {
+    let exe = env!("CARGO_BIN_EXE_opensight");
+    let child = Command::new(exe)
+        .args(["serve", &port.to_string(), file.to_str().unwrap()])
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(5), "server did not start");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    child
+}
+
+fn free_port() -> u16 {
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    port
+}
+
+#[test]
+fn websocket_supports_two_concurrent_clients() {
+    let port = free_port();
+    let mut file = std::env::temp_dir();
+    file.push(format!("opensight_ws2_{}.mp4", std::process::id()));
+    std::fs::write(&file, sample_mp4()).unwrap();
+    let mut child = spawn_server(port, &file);
+    let mut a = handshake(port);
+    let mut b = handshake(port);
+    send_client_text(&mut a, "version");
+    send_client_text(&mut b, "inspect container");
+    let (_, ta) = read_server_frame(&mut a);
+    let (_, tb) = read_server_frame(&mut b);
+    let va: serde_json::Value = serde_json::from_str(&ta).unwrap();
+    let vb: serde_json::Value = serde_json::from_str(&tb).unwrap();
+    assert_eq!(va["kind"], "version");
+    assert_eq!(vb["kind"], "container properties");
+    // interleaved requests on both connections still work
+    send_client_text(&mut b, "version");
+    send_client_text(&mut a, "inspect video");
+    let (_, tb2) = read_server_frame(&mut b);
+    let (_, ta2) = read_server_frame(&mut a);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&tb2).unwrap()["kind"], "version");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&ta2).unwrap()["kind"], "video properties");
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&file);
+}
+
 #[test]
 fn websocket_engine_serves_commands() {
     // find a free port
