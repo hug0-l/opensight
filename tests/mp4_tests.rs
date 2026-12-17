@@ -7,11 +7,19 @@ fn bx(typ: &str, body: &[u8]) -> Vec<u8> {
     v
 }
 
-fn trak(handler: &str) -> Vec<u8> {
+fn trak(handler: &str, codec: &str) -> Vec<u8> {
     let mut hdlr = vec![0u8; 8];
     hdlr.extend_from_slice(handler.as_bytes());
     hdlr.extend_from_slice(&[0u8; 12]);
-    bx("trak", &bx("mdia", &bx("hdlr", &hdlr)))
+    let mut stsd = vec![0u8; 8]; // version/flags + entry_count (patched below)
+    stsd[7] = 1;
+    let mut entry = 16u32.to_be_bytes().to_vec(); // sample entry size
+    entry.extend_from_slice(codec.as_bytes());    // format fourcc
+    entry.extend_from_slice(&[0u8; 8]);           // reserved + fields
+    stsd.extend(entry);
+    let stbl = bx("stbl", &bx("stsd", &stsd));
+    let minf = bx("minf", &stbl);
+    bx("trak", &bx("mdia", &[bx("hdlr", &hdlr), minf].concat()))
 }
 
 fn sample_mp4() -> Vec<u8> {
@@ -23,10 +31,10 @@ fn sample_mp4() -> Vec<u8> {
     mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes()); // timescale
     mvhd[16..20].copy_from_slice(&2500u32.to_be_bytes()); // duration
     let mut moov_body = bx("mvhd", &mvhd);
-    moov_body.extend(trak("vide"));
-    moov_body.extend(trak("soun"));
-    moov_body.extend(trak("soun"));
-    moov_body.extend(trak("text"));
+    moov_body.extend(trak("vide", "avc1"));
+    moov_body.extend(trak("soun", "mp4a"));
+    moov_body.extend(trak("soun", "ac-3"));
+    moov_body.extend(trak("text", "tx3g"));
     let moov = bx("moov", &moov_body);
     let mdat = bx("mdat", &[0u8; 16]);
     [ftyp, moov, mdat].concat()
@@ -43,6 +51,8 @@ fn probe_mp4_counts_and_duration() {
     assert_eq!(info.video_tracks, 1);
     assert_eq!(info.audio_tracks, 2);
     assert_eq!(info.subtitle_tracks, 1);
+    assert_eq!(info.video_codecs, vec!["avc1".to_string()]);
+    assert_eq!(info.audio_codecs, vec!["mp4a".to_string(), "ac-3".to_string()]);
 }
 
 #[test]

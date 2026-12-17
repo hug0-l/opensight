@@ -10,6 +10,9 @@ pub struct Mp4Info {
     pub video_tracks: usize,
     pub audio_tracks: usize,
     pub subtitle_tracks: usize,
+    /// FourCC sample-entry codecs per track (e.g. avc1, hvc1, mp4a), in track order.
+    pub video_codecs: Vec<String>,
+    pub audio_codecs: Vec<String>,
 }
 
 fn be32(d: &[u8], o: usize) -> Option<u32> {
@@ -46,31 +49,51 @@ fn boxes(data: &[u8]) -> Result<Vec<(String, &[u8])>, String> {
     Ok(out)
 }
 
-fn handler_types(moov: &[u8]) -> Result<[usize; 3], String> {
+fn sample_entry_codec(stbl: &[u8]) -> String {
+    let Ok(boxes) = boxes(stbl) else { return String::new() };
+    for (typ, body) in boxes {
+        if typ == "stsd" && body.len() >= 16 {
+            // version/flags (4) + entry_count (4) + sample entry: size (4) + format (4)
+            return fourcc(&body[12..16]);
+        }
+    }
+    String::new()
+}
+
+fn track_info(moov: &[u8]) -> Result<(usize, usize, usize, Vec<String>, Vec<String>), String> {
     let mut counts = [0usize; 3]; // video, audio, subtitle
-    for (typ, body) in boxes(moov)? {
+    let mut video_codecs = Vec::new();
+    let mut audio_codecs = Vec::new();
+    for (typ, trak) in boxes(moov)? {
         if typ != "trak" {
             continue;
         }
         let mut handler = String::new();
-        for (t2, mdia) in boxes(body)? {
+        let mut codec = String::new();
+        for (t2, mdia) in boxes(trak)? {
             if t2 != "mdia" {
                 continue;
             }
-            for (t3, hdlr_payload) in boxes(mdia)? {
-                if t3 == "hdlr" && hdlr_payload.len() >= 12 {
-                    handler = fourcc(&hdlr_payload[8..12]);
+            for (t3, mdia_body) in boxes(mdia)? {
+                if t3 == "hdlr" && mdia_body.len() >= 12 {
+                    handler = fourcc(&mdia_body[8..12]);
+                } else if t3 == "minf" {
+                    for (t4, minf_body) in boxes(mdia_body).unwrap_or_default() {
+                        if t4 == "stbl" {
+                            codec = sample_entry_codec(minf_body);
+                        }
+                    }
                 }
             }
         }
         match handler.as_str() {
-            "vide" => counts[0] += 1,
-            "soun" => counts[1] += 1,
+            "vide" => { counts[0] += 1; video_codecs.push(codec); }
+            "soun" => { counts[1] += 1; audio_codecs.push(codec); }
             "subt" | "sbtl" | "text" | "clcp" => counts[2] += 1,
             _ => {}
         }
     }
-    Ok(counts)
+    Ok((counts[0], counts[1], counts[2], video_codecs, audio_codecs))
 }
 
 /// Probe an ISO-BMFF byte buffer.
@@ -115,9 +138,11 @@ pub fn probe_mp4(data: &[u8]) -> Result<Mp4Info, String> {
             }
         }
     }
-    let [v, a, s] = handler_types(moov)?;
+    let (v, a, s, vc, ac) = track_info(moov)?;
     info.video_tracks = v;
     info.audio_tracks = a;
     info.subtitle_tracks = s;
+    info.video_codecs = vc;
+    info.audio_codecs = ac;
     Ok(info)
 }

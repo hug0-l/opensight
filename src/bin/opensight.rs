@@ -22,6 +22,8 @@ fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
             "video track count": info.video_tracks,
             "audio track count": info.audio_tracks,
             "subtitle track count": info.subtitle_tracks,
+            "video codecs": info.video_codecs,
+            "audio codecs": info.audio_codecs,
         }));
     }
     if let Ok(info) = wav::probe_wav(bytes) {
