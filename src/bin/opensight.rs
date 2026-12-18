@@ -1,10 +1,12 @@
-//! OpenSight CLI — inspect (MP4/WAV/MPEG-TS), Engine REPL, and WebSocket server.
+//! OpenSight CLI — inspect, analyze, URI dispatch, Engine REPL, and WebSocket server.
 use std::io::{self, BufRead, Write};
 use std::net::TcpListener;
 use std::process::ExitCode;
 
 use opensight_engine::engine::VERSION;
-use opensight_engine::{avi, ebml, image, mpegts, mp4, wav, ws, Engine};
+use opensight_engine::{
+    analysis::{AnalysisContext, AnalysisEngine}, avi, ebml, image, mpegts, mp4, uri, wav, ws, Engine,
+};
 use serde_json::{json, Value};
 
 fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
@@ -108,6 +110,34 @@ fn cmd_inspect(path: &str) -> ExitCode {
     }
 }
 
+fn cmd_analyze(path: &str) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("opensight: cannot read {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let engine = AnalysisEngine::v1();
+    let ctx = AnalysisContext::new(path, &bytes);
+    let findings = engine.run(&ctx);
+    let report = json!({
+        "kind": "analysis",
+        "path": path,
+        "providers": engine.provider_names(),
+        "finding count": findings.len(),
+        "findings": findings.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    ExitCode::SUCCESS
+}
+
+fn cmd_uri(uri: &str) -> ExitCode {
+    let action = uri::dispatch(uri);
+    println!("{}", serde_json::to_string_pretty(&action.to_json()).unwrap_or_default());
+    ExitCode::SUCCESS
+}
+
 fn cmd_engine(open: Option<String>) -> ExitCode {
     let mut eng = Engine::new();
     if let Some(p) = open {
@@ -182,6 +212,8 @@ fn usage() {
     eprintln!("opensight {VERSION}");
     eprintln!("usage:");
     eprintln!("  opensight inspect <file>                 probe MP4/MOV, WAV or MPEG-TS as JSON");
+    eprintln!("  opensight analyze <file>                 run analysis providers and print findings JSON");
+    eprintln!("  opensight uri <uri>                      parse switch:// / switch-license:// URI as JSON");
     eprintln!("  opensight engine [--open <file>]         line-oriented Engine protocol REPL (stdin)");
     eprintln!("  opensight trim-audio <in> <out> <ms> <ms> trim a PCM WAV to [start,end) (end 0 = EOF)");
     eprintln!("  opensight serve <port> <file>            WebSocket Engine server on 127.0.0.1:<port>");
@@ -197,6 +229,20 @@ fn main() -> ExitCode {
         }
         Some("inspect") => match args.get(1) {
             Some(p) => cmd_inspect(p),
+            None => {
+                usage();
+                ExitCode::from(64)
+            }
+        },
+        Some("analyze") => match args.get(1) {
+            Some(p) => cmd_analyze(p),
+            None => {
+                usage();
+                ExitCode::from(64)
+            }
+        },
+        Some("uri") => match args.get(1) {
+            Some(u) => cmd_uri(u),
             None => {
                 usage();
                 ExitCode::from(64)
