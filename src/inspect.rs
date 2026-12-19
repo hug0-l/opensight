@@ -51,6 +51,55 @@ pub fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
                     "codec": t.codec,
                     "channels": t.channels,
                     "sampleRate": t.sample_rate,
+                    "sampleSize": t.sample_size,
+                    "mediaTimescale": t.media_timescale,
+                    "language": t.language,
+                    "extendedLanguage": t.extended_language,
+                })
+            })
+            .collect();
+        let video_tracks: Vec<Value> = info
+            .video_track_info
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let colour = info.video_colour.get(i);
+                json!({
+                    "track": i + 1,
+                    "codec": t.codec,
+                    "width": t.width,
+                    "height": t.height,
+                    "displayWidth": t.tkhd_width,
+                    "displayHeight": t.tkhd_height,
+                    "depth": t.depth,
+                    "compressorName": t.compressor_name,
+                    "mediaTimescale": t.media_timescale,
+                    "mediaDuration": t.media_duration,
+                    "tkhdDuration": t.tkhd_duration,
+                    "language": t.language,
+                    "extendedLanguage": t.extended_language,
+                    "pixelAspect": t.pixel_aspect.map(|(h, v)| json!({"hSpacing": h, "vSpacing": v})),
+                    "cleanAperture": t.clean_aperture.as_ref().map(|c| json!({
+                        "widthN": c.width_n, "widthD": c.width_d,
+                        "heightN": c.height_n, "heightD": c.height_d,
+                        "horizOffN": c.horiz_off_n, "horizOffD": c.horiz_off_d,
+                        "vertOffN": c.vert_off_n, "vertOffD": c.vert_off_d,
+                        "rect": c.rect(t.width.unwrap_or(0) as i64, t.height.unwrap_or(0) as i64),
+                    })),
+                    "bitRate": t.bitrate.as_ref().map(|b| json!({
+                        "bufferSizeDb": b.buffer_size_db, "maxBitrate": b.max_bitrate, "avgBitrate": b.avg_bitrate,
+                    })),
+                    "field": t.field.map(|(count, order)| json!({"fieldCount": count, "fieldOrder": order})),
+                    "bitDepth": t.codec_config.as_ref().and_then(|c| c.bit_depth_luma),
+                    "chromaSubsampling": t.codec_config.as_ref().and_then(|c| c.chroma_name()),
+                    "chromaFormat": t.codec_config.as_ref().and_then(|c| c.chroma_format),
+                    "videoFullRange": t.codec_config.as_ref().and_then(|c| c.video_full_range),
+                    "frameMbsOnly": t.codec_config.as_ref().and_then(|c| c.frame_mbs_only),
+                    "timingFps": t.timing_fps(),
+                    "sttsFps": t.stts_fps(),
+                    "sampleTableBitrate": t.sample_table_bitrate(),
+                    "alphaCapable": t.alpha_capable,
+                    "fullRange": colour.and_then(|c| c.full_range),
                 })
             })
             .collect();
@@ -72,6 +121,7 @@ pub fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
             "subtitleCodecs": info.subtitle_codecs,
             "videoColour": video_colour,
             "audioTracks": audio_tracks,
+            "videoTracks": video_tracks,
         }));
     }
     if let Ok(info) = wav::probe_wav(bytes) {
@@ -87,6 +137,42 @@ pub fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
         }));
     }
     if let Ok(info) = mpegts::probe_ts(bytes) {
+        let streams: Vec<Value> = info
+            .streams
+            .iter()
+            .map(|s| {
+                let descriptors: Vec<Value> = s
+                    .descriptors
+                    .iter()
+                    .map(|d| {
+                        json!({
+                            "tag": d.tag,
+                            "length": d.length,
+                            "name": d.name,
+                            "languages": d.languages,
+                            "registration": d.registration,
+                            "raw": d.raw_hex,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "program": s.program,
+                    "pid": s.pid,
+                    "streamType": s.stream_type,
+                    "codec": s.codec,
+                    "kind": s.kind,
+                    "languages": s.languages,
+                    "registration": s.registration,
+                    "pesPackets": s.pes_packets,
+                    "descriptors": descriptors,
+                })
+            })
+            .collect();
+        let pes_counts: Vec<Value> = info
+            .pes_counts
+            .iter()
+            .map(|c| json!({"pid": c.pid, "packets": c.packets}))
+            .collect();
         return Ok(json!({
             "kind": "container properties", "format": "MPEG-TS",
             "path": path,
@@ -94,7 +180,21 @@ pub fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
             "size": bytes.len(),
             "packets": info.packets, "programs": info.programs,
             "video track count": info.video_streams,
-            "audio track count": info.audio_streams, "subtitle track count": 0,
+            "audio track count": info.audio_streams,
+            "subtitle track count": info.subtitle_streams,
+            "pmtPids": info.pmt_pids,
+            "pcrPid": info.pcr_pid,
+            "pcrSamples": info.pcr_samples,
+            "pcrMin90k": info.pcr_min_90k,
+            "pcrMax90k": info.pcr_max_90k,
+            "pesPackets": info.pes_packets,
+            "pesCounts": pes_counts,
+            "streams": streams,
+            "scte35": {
+                "present": info.scte35_packets > 0 || info.streams.iter().any(|s| s.kind == "scte35"),
+                "packets": info.scte35_packets,
+                "events": info.scte35_events,
+            },
         }));
     }
     if let Ok(info) = avi::probe_avi(bytes) {

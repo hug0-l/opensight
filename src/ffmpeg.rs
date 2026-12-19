@@ -132,6 +132,232 @@ pub fn transcode(input: &str, output: &str, extra_args: &[String]) -> Result<(),
     Ok(())
 }
 
+/// CPU tone-map options for the transcode path.
+///
+/// The decoded frame is converted to 64-bit RGBA (`rgba64le`) by FFmpeg without
+/// any transfer-function conversion; each 16-bit code value is rounded to a
+/// binary16 half-float and run through the CPU look-up table
+/// ([`crate::tone_map_cpu`]) row by row, producing BGRA8 frames that are fed to
+/// a second FFmpeg process for encoding. This applies the recovered CPU
+/// half-float pipeline (PQ Reinhard / HLG system-gamma / SDR passthrough, then
+/// gamma 2.2 display encoding and optional BT.2020 -> BT.709 matrix) to real
+/// frames; it is not a GPU/libplacebo tone-map.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CpuToneMapOptions {
+    pub transfer: crate::tone_map_cpu::TransferFn,
+    pub opts: crate::tone_map_cpu::ToneMapOptions,
+    /// Recovered row-path 5th byte argument (0/1/2 = SDR/PQ/HLG elsewhere).
+    pub flag5: u8,
+    pub apply_matrix: bool,
+}
+
+/// Convert an f32 in `0..=1` to IEEE binary16 bits (round to nearest even).
+pub fn f32_to_half_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x7F_FFFF;
+    if exp == 0xFF {
+        return sign | 0x7C00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let mant = frac | 0x80_0000;
+        let shift = (14 - half_exp) as u32;
+        let mut h = (mant >> shift) as u16;
+        let rem = mant & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        if rem > halfway || (rem == halfway && (h & 1) == 1) {
+            h += 1;
+        }
+        return sign | h;
+    }
+    let mut h = ((half_exp as u16) << 10) | ((frac >> 13) as u16);
+    let rem = frac & 0x1FFF;
+    if rem > 0x1000 || (rem == 0x1000 && (h & 1) == 1) {
+        h = h.wrapping_add(1);
+    }
+    sign | h
+}
+
+fn parse_rate(raw: &str) -> Option<(u32, u32)> {
+    let (n, d) = raw.split_once('/')?;
+    let n: u32 = n.trim().parse().ok()?;
+    let d: u32 = d.trim().parse().ok()?;
+    (n > 0 && d > 0).then_some((n, d))
+}
+
+/// Run the CPU tone-map over decoded frames while transcoding `input` to `output`.
+///
+/// Pipeline: FFmpeg decode (first video stream -> `rgba64le`, BT.2020 full-range
+/// RGB order, no transfer conversion) -> Rust CPU LUT per row -> `bgra` -> FFmpeg
+/// encode (extra_args, or a default `libx264`/`yuv420p` encode; audio is copied
+/// from the original input). Returns a JSON report with frame/pixel counters.
+pub fn transcode_tone_map_cpu(
+    input: &str,
+    output: &str,
+    tm: &CpuToneMapOptions,
+    extra_args: &[String],
+) -> Result<Value, String> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use crate::tone_map_cpu::{tone_map_row_to_bgra8, ToneMapCaches};
+
+    let probe = probe_json(input)?;
+    let stream = probe["streams"]
+        .as_array()
+        .and_then(|s| s.iter().find(|st| st["codec_type"] == "video"))
+        .ok_or_else(|| "input has no video stream for tone-map transcode".to_string())?;
+    let width = stream["width"].as_u64().ok_or("video stream has no width")? as usize;
+    let height = stream["height"].as_u64().ok_or("video stream has no height")? as usize;
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err(format!(
+            "tone-map transcode requires non-zero even video dimensions (got {width}x{height})"
+        ));
+    }
+    let rate = stream["avg_frame_rate"]
+        .as_str()
+        .and_then(parse_rate)
+        .or_else(|| stream["r_frame_rate"].as_str().and_then(parse_rate))
+        .unwrap_or((25, 1));
+    let rate_str = format!("{}/{}", rate.0, rate.1);
+
+    // 1. Decoder: video only -> rgba64le rawvideo on stdout.
+    let mut decoder = Command::new(ffmpeg_bin())
+        .args(["-nostdin", "-v", "error", "-i", input, "-map", "0:v:0"])
+        .args(["-vf", "scale=out_color_matrix=bt2020:out_range=full,format=rgba64le"])
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba64le", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ffmpeg (decode) not runnable: {e}"))?;
+    let mut dec_stdout = decoder.stdout.take().ok_or("decoder stdout unavailable")?;
+    let dec_stderr = decoder.stderr.take().ok_or("decoder stderr unavailable")?;
+    let dec_err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        let mut f = dec_stderr;
+        let _ = f.read_to_string(&mut s);
+        s
+    });
+
+    // 2. Encoder: raw BGRA frames on stdin + original input for audio copy.
+    let mut enc_cmd = Command::new(ffmpeg_bin());
+    enc_cmd.args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgra"]);
+    enc_cmd.args(["-s", &format!("{width}x{height}"), "-framerate", &rate_str, "-i", "pipe:0"]);
+    enc_cmd.args(["-i", input, "-map", "0:v:0", "-map", "1:a?"]);
+    if extra_args.is_empty() {
+        enc_cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]);
+    } else {
+        enc_cmd.args(extra_args);
+    }
+    enc_cmd.args(["-c:a", "copy", output]);
+    enc_cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut encoder = enc_cmd
+        .spawn()
+        .map_err(|e| format!("ffmpeg (encode) not runnable: {e}"))?;
+    let mut enc_stdin = encoder.stdin.take().ok_or("encoder stdin unavailable")?;
+    let enc_stderr = encoder.stderr.take().ok_or("encoder stderr unavailable")?;
+    let enc_err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        let mut f = enc_stderr;
+        let _ = f.read_to_string(&mut s);
+        s
+    });
+
+    let caches = ToneMapCaches::new();
+    let transfer_byte = match tm.transfer {
+        crate::tone_map_cpu::TransferFn::Sdr => 0u8,
+        crate::tone_map_cpu::TransferFn::Pq => 1,
+        crate::tone_map_cpu::TransferFn::Hlg => 2,
+    };
+    let src_frame_bytes = width * height * 8;
+    let mut raw = vec![0u8; src_frame_bytes];
+    let mut src_half = vec![0u16; width * 4];
+    let mut row_bgra = vec![0u8; width * 4];
+    let mut frames: u64 = 0;
+    let mut loop_err: Option<String> = None;
+
+    loop {
+        match dec_stdout.read_exact(&mut raw) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                // Clean EOF only when nothing partial was read (read_exact leaves
+                // the buffer untouched on immediate EOF).
+                break;
+            }
+            Err(e) => {
+                loop_err = Some(format!("reading decoded frame: {e}"));
+                break;
+            }
+        }
+        for y in 0..height {
+            let row_off = y * width * 8;
+            for x in 0..width {
+                let p = row_off + x * 8;
+                for c in 0..3 {
+                    let v = u16::from_le_bytes([raw[p + c * 2], raw[p + c * 2 + 1]]);
+                    src_half[x * 4 + c] = f32_to_half_bits(v as f32 / 65535.0);
+                }
+                src_half[x * 4 + 3] = f32_to_half_bits(1.0);
+            }
+            if let Err(e) = tone_map_row_to_bgra8(
+                &src_half,
+                &mut row_bgra,
+                width,
+                transfer_byte,
+                tm.flag5,
+                tm.opts,
+                &caches,
+                tm.apply_matrix,
+            ) {
+                loop_err = Some(e);
+                break;
+            }
+            if let Err(e) = enc_stdin.write_all(&row_bgra) {
+                loop_err = Some(format!("writing BGRA row to encoder: {e}"));
+                break;
+            }
+        }
+        if loop_err.is_some() {
+            break;
+        }
+        frames += 1;
+    }
+    drop(enc_stdin);
+    drop(dec_stdout);
+    let dec_status = decoder.wait().map_err(|e| format!("wait decoder: {e}"))?;
+    let enc_status = encoder.wait().map_err(|e| format!("wait encoder: {e}"))?;
+    let dec_err = dec_err_thread.join().unwrap_or_default();
+    let enc_err = enc_err_thread.join().unwrap_or_default();
+    if let Some(e) = loop_err {
+        return Err(e);
+    }
+    if !dec_status.success() {
+        return Err(format!("ffmpeg decode failed: {}", dec_err.trim()));
+    }
+    if !enc_status.success() {
+        return Err(format!("ffmpeg encode failed: {}", enc_err.trim()));
+    }
+    if frames == 0 {
+        return Err("tone-map transcode decoded no video frames".into());
+    }
+    let size = std::fs::metadata(output).ok().map(|m| m.len());
+    Ok(json!({
+        "frames": frames,
+        "width": width,
+        "height": height,
+        "frameRate": rate_str,
+        "cpuLut": true,
+        "size": size,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +388,24 @@ mod tests {
         v.extend_from_slice(&data_len.to_le_bytes());
         v.resize(v.len() + data_len as usize, 0);
         v
+    }
+
+    #[test]
+    fn f32_to_half_bits_matches_ieee_binary16() {
+        assert_eq!(f32_to_half_bits(0.0), 0x0000);
+        assert_eq!(f32_to_half_bits(1.0), 0x3C00);
+        assert_eq!(f32_to_half_bits(0.5), 0x3800);
+        assert_eq!(f32_to_half_bits(2.0), 0x4000);
+        assert_eq!(f32_to_half_bits(-1.0), 0xBC00);
+        assert_eq!(f32_to_half_bits(65504.0), 0x7BFF);
+        assert_eq!(f32_to_half_bits(100000.0), 0x7C00);
+        // 1/65535 (smallest 16-bit code step) is a binary16 subnormal.
+        let small = f32_to_half_bits(1.0 / 65535.0);
+        assert!(small > 0 && small < 0x0400, "expected subnormal, got {small:#06x}");
+        // Round trip exactly for values representable in binary16.
+        let bits = f32_to_half_bits(0.333251953125);
+        let back = crate::tone_map_cpu::half_to_f32(bits);
+        assert!((back - 0.333251953125).abs() < 1e-9);
     }
 
     #[test]

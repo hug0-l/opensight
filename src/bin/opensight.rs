@@ -4,7 +4,7 @@ use std::net::TcpListener;
 use std::process::ExitCode;
 
 use opensight_engine::engine::VERSION;
-use opensight_engine::{ffmpeg, inspect, itunes, loudness, ui, uri, wav, ws, Engine};
+use opensight_engine::{ffmpeg, inspect, itunes, itunes_build, loudness, ui, uri, wav, ws, Engine};
 use serde_json::json;
 
 fn cmd_inspect(path: &str) -> ExitCode {
@@ -111,6 +111,34 @@ fn cmd_itunes_validate(path: &str) -> ExitCode {
         }
     };
     match itunes::validation_report(&doc) {
+        Ok(report) => {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("opensight: {e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn cmd_itunes_build(path: &str, out_dir: Option<&str>) -> ExitCode {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("opensight: cannot read {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let doc: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("opensight: invalid JSON in {path}: {e}");
+            return ExitCode::from(3);
+        }
+    };
+    let default_out = std::path::PathBuf::from(out_dir.unwrap_or("itunes"));
+    match itunes_build::build_package(&doc, &default_out) {
         Ok(report) => {
             println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
             ExitCode::SUCCESS
@@ -298,6 +326,7 @@ fn usage() {
     eprintln!("  opensight hdr <pq|hlg> <r> <g> <b>       tone-map encoded RGB (0..1) to SDR BT.709 as JSON");
     eprintln!("  opensight loudness <file.wav>            ITU-R BS.1770-4 loudness report for a PCM WAV as JSON");
     eprintln!("  opensight itunes-validate <json-file>    validate an iTunes Store Package JSON (package + optional media) as JSON");
+    eprintln!("  opensight itunes-build <json-file> [out_dir] build an .itmsp folder + metadata.xml as JSON");
     eprintln!("  opensight ffprobe <file>                 ffprobe JSON bridge (optional FFmpeg install)");
     eprintln!("  opensight frame <in> <out.png> [at_secs] extract one frame via the FFmpeg bridge");
     eprintln!("  opensight transcode <in> <out> [ffmpeg args...] convert/remux via the FFmpeg bridge");
@@ -359,6 +388,13 @@ fn main() -> ExitCode {
         },
         Some("itunes-validate") => match args.get(1) {
             Some(p) => cmd_itunes_validate(p),
+            None => {
+                usage();
+                ExitCode::from(64)
+            }
+        },
+        Some("itunes-build") => match args.get(1) {
+            Some(p) => cmd_itunes_build(p, args.get(2).map(String::as_str)),
             None => {
                 usage();
                 ExitCode::from(64)

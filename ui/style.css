@@ -3533,3 +3533,29 @@ select:focus-visible {
     transition-duration: 0.001ms !important;
   }
 }
+
+/* DProperty editability indicator (Inspector Edit mode) */
+.dprop-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--line, #2a2f3a);
+  border-radius: 6px;
+  font-size: 11px;
+}
+.dprop-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  border: 1px dashed currentColor;
+  white-space: nowrap;
+}
+.dprop-badge.is-readonly { opacity: 0.75; }
+.dprop-badge.is-editable { border-style: solid; }
+.dprop-note { opacity: 0.7; font-size: 10px; }

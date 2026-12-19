@@ -301,8 +301,14 @@ impl AnalysisProvider for ContainerSanityProvider {
                 out.push(Finding::info(
                     "container-ok",
                     format!(
-                        "MPEG-TS: {} packet(s), {} program(s), {} video / {} audio stream(s)",
-                        t.packets, t.programs, t.video_streams, t.audio_streams
+                        "MPEG-TS: {} packet(s), {} program(s), {} video / {} audio / {} subtitle stream(s), {} PES packet(s), {} PCR sample(s)",
+                        t.packets,
+                        t.programs,
+                        t.video_streams,
+                        t.audio_streams,
+                        t.subtitle_streams,
+                        t.pes_packets,
+                        t.pcr_samples
                     ),
                 ));
                 if t.programs == 0 {
@@ -311,10 +317,53 @@ impl AnalysisProvider for ContainerSanityProvider {
                         "MPEG-TS: no programs found in PAT",
                     ));
                 }
-                if t.video_streams + t.audio_streams == 0 {
+                if t.video_streams + t.audio_streams + t.subtitle_streams == 0 {
                     out.push(Finding::warning(
                         "ts-no-elementary-streams",
                         "MPEG-TS: PMT declares no audio/video elementary streams",
+                    ));
+                }
+                if t.pes_packets > 0 && t.pcr_samples == 0 {
+                    out.push(Finding::warning(
+                        "ts-no-pcr",
+                        "MPEG-TS: elementary PES packets are present but no PCR samples were found in adaptation fields",
+                    ));
+                }
+                let unknown: Vec<u16> = t
+                    .streams
+                    .iter()
+                    .filter(|s| s.kind == "unknown")
+                    .map(|s| s.pid)
+                    .collect();
+                if !unknown.is_empty() {
+                    out.push(Finding::warning(
+                        "ts-unknown-stream-type",
+                        format!(
+                            "MPEG-TS: PMT declares unrecognised stream type(s) on PID(s) {}",
+                            unknown.iter().map(|p| format!("0x{p:04X}")).collect::<Vec<_>>().join(", ")
+                        ),
+                    ));
+                }
+                for s in &t.streams {
+                    if !s.languages.is_empty() {
+                        out.push(Finding::info(
+                            "ts-stream-language",
+                            format!(
+                                "MPEG-TS: PID 0x{:04X} ({}) language {}",
+                                s.pid,
+                                s.codec,
+                                s.languages.join(", ")
+                            ),
+                        ));
+                    }
+                }
+                if t.scte35_packets > 0 || t.streams.iter().any(|s| s.kind == "scte35") {
+                    out.push(Finding::info(
+                        "ts-scte35",
+                        format!(
+                            "MPEG-TS: SCTE-35 present: {} section packet(s), {} splice event(s)",
+                            t.scte35_packets, t.scte35_events
+                        ),
                     ));
                 }
             }
@@ -704,34 +753,169 @@ pub fn conflict_spec(id: &str) -> Option<&'static ConflictSpec> {
     CONFLICTS.iter().find(|c| c.id == id)
 }
 
+/// Per-ID detector status: `(implementation_status, source, formats)`.
+///
+/// * `implemented` — direct container-vs-essence pair parsed by the native probes.
+/// * `implemented_derived` — the executable has no isolated helper for this ID
+///   (or it is an aggregate); OpenSight derives it from parsed metadata.
+/// * `gap` — no detector.
+pub fn conflict_implementation(id: &str) -> (&'static str, &'static str, &'static str) {
+    match id {
+        "VideoSizeConflict" => (
+            "implemented",
+            "ISO-BMFF tkhd display size vs visual sample entry width/height; AVI avih vs strf BITMAPINFOHEADER",
+            "ISO-BMFF, AVI",
+        ),
+        "DurationConflict" => (
+            "implemented",
+            "AVI avih duration (frames x microseconds) vs strh length x scale/rate; ISO-BMFF tkhd duration (movie timescale) vs mdhd duration (media timescale)",
+            "AVI, ISO-BMFF",
+        ),
+        "FrameCountConflict" => (
+            "implemented_derived",
+            "AVI avih total frames vs strh dwLength; ISO-BMFF stts sample count vs stsz sample count (derived: no direct helper isolated in the aggregator)",
+            "AVI, ISO-BMFF",
+        ),
+        "TimeScaleConflict" => (
+            "implemented",
+            "ISO-BMFF audio mdhd media timescale vs audio sample-entry sample rate",
+            "ISO-BMFF",
+        ),
+        "FormatConflict" => (
+            "implemented",
+            "AVI strh fccHandler vs strf biCompression; ISO-BMFF sample-entry fourcc vs codec configuration box family (avcC/hvcC/vpcC/av1C)",
+            "AVI, ISO-BMFF",
+        ),
+        "BitRateConflict" => (
+            "implemented",
+            "AVI audio strh dwRate/dwScale vs WAVEFORMATEX nAvgBytesPerSec; ISO-BMFF btrt avgBitrate vs stsz-derived average bitrate",
+            "AVI, ISO-BMFF",
+        ),
+        "BitDepthConflict" => (
+            "implemented",
+            "ISO-BMFF audio sample-entry samplesize vs PCM codec fourcc (sowt/twos/in24/in32/fl32/fl64); ISO-BMFF cross-track codec bit depth from avcC SPS / hvcC / vpcC / av1C; AVI PCM block align vs WAVEFORMATEX wBitsPerSample",
+            "ISO-BMFF, AVI",
+        ),
+        "SubsamplingConflict" => (
+            "implemented",
+            "ISO-BMFF cross-track chroma_format from codec configuration (avcC SPS / hvcC / vpcC / av1C)",
+            "ISO-BMFF",
+        ),
+        "ColorSpaceConflict" => (
+            "implemented_derived",
+            "ISO-BMFF opaque ICC colr (prof/rICC) and cross-track colour_type mismatch (derived: no ColorspaceContext exists in the executable)",
+            "ISO-BMFF",
+        ),
+        "ColorPrimariesConflict" => (
+            "implemented",
+            "ISO-BMFF colr primaries unspecified/reserved/unknown and cross-track nclx/nclc mismatch (value 2 compared normally per helper rule)",
+            "ISO-BMFF",
+        ),
+        "ColorMatrixCoefficientsConflict" => (
+            "implemented",
+            "ISO-BMFF colr matrix unspecified/reserved/unknown and cross-track nclx/nclc mismatch (value 2 compared normally per helper rule)",
+            "ISO-BMFF",
+        ),
+        "ColorTransferCharacteristicsConflict" => (
+            "implemented",
+            "ISO-BMFF colr transfer unspecified/reserved/unknown and cross-track nclx/nclc mismatch (value 2 compared normally per helper rule)",
+            "ISO-BMFF",
+        ),
+        "RangeConflict" => (
+            "implemented",
+            "ISO-BMFF colr nclx full_range_flag vs AVC SPS VUI video_full_range_flag, and cross-track full_range mismatch",
+            "ISO-BMFF",
+        ),
+        "AlphaChannelConflict" => (
+            "implemented",
+            "ISO-BMFF visual sample-entry depth 32 vs non-alpha codec fourcc; AVI 32-bit strf biBitCount vs non-alpha compressed video codec (heuristic around HasAlphaChannel + object type check)",
+            "ISO-BMFF, AVI",
+        ),
+        "LanguageConflict" => (
+            "implemented",
+            "ISO-BMFF mdhd 3-letter language vs elng extended language tag on video and audio tracks (und/backtick skipped)",
+            "ISO-BMFF",
+        ),
+        "FrameRateAndFieldOrderConflict" => (
+            "implemented_derived",
+            "AVI avih microseconds-per-frame vs strh dwRate/dwScale (composite frame-rate/field-order detector)",
+            "AVI",
+        ),
+        "FramerateConflict" => (
+            "implemented",
+            "ISO-BMFF stts-derived frame rate (samples x timescale / duration) vs AVC SPS VUI timing info; GXF video track fps vs material fps",
+            "ISO-BMFF, GXF",
+        ),
+        "FieldOrderConflict" => (
+            "implemented",
+            "ISO-BMFF fiel box field count (interlaced/progressive) vs AVC SPS frame_mbs_only_flag",
+            "ISO-BMFF",
+        ),
+        "PixelAspectRatioConflict" => (
+            "implemented",
+            "ISO-BMFF pasp hSpacing:vSpacing vs PAR implied by tkhd display dimensions and visual sample-entry dimensions",
+            "ISO-BMFF",
+        ),
+        "CleanApertureConflict" => (
+            "implemented",
+            "ISO-BMFF clap clean aperture size vs tkhd display dimensions, with the clap rectangle computed inside the sample-entry dimensions",
+            "ISO-BMFF",
+        ),
+        _ => ("gap", "unknown conflict id", ""),
+    }
+}
+
 /// `GET /api/conflicts/schema` payload: the 20 documented conflict IDs with
-/// inspector-inline flag, documented template/draft status and offset, plus honest
-/// notes on what is derived or still unknown.
+/// inspector-inline flag, documented template/draft status and offset,
+/// per-ID implementation status/source, plus honest notes on remaining gaps.
 pub fn conflict_schema_json() -> Value {
+    let conflicts: Vec<Value> = CONFLICTS
+        .iter()
+        .map(|c| {
+            let (status, source, formats) = conflict_implementation(c.id);
+            let mut v = c.to_json();
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("implemented".into(), json!(status != "gap"));
+                obj.insert("implementation_status".into(), json!(status));
+                obj.insert("detector_source".into(), json!(source));
+                obj.insert("detector_formats".into(), json!(formats));
+            }
+            v
+        })
+        .collect();
+    let implemented_checks: Vec<Value> = CONFLICTS
+        .iter()
+        .map(|c| {
+            let (status, source, formats) = conflict_implementation(c.id);
+            json!({"id": c.id, "status": status, "source": source, "formats": formats})
+        })
+        .chain([
+            json!({"id": "missing-audio", "status": "own", "source": "declared audio tracks vs probe audio count (not one of the 20 documented IDs)", "formats": "all"}),
+            json!({"id": "missing-subtitle", "status": "own", "source": "declared/expected subtitles vs probe count (existing provider, not a documented ID)", "formats": "all"}),
+        ])
+        .collect();
     json!({
         "kind": "conflicts schema",
-        "source": "cleanroom-spec/evidence/switch-export-analysis-gaps.md §4.3 (SW-04)",
+        "source": "cleanroom-spec/evidence/switch-export-analysis-gaps.md §4.3 (SW-04) + impl-study-switch.md §5",
         "count": CONFLICTS.len(),
         "inline_count": CONFLICTS.iter().filter(|c| c.inline).count(),
+        "implemented_count": CONFLICTS.iter().filter(|c| conflict_implementation(c.id).0 != "gap").count(),
+        "gap_count": CONFLICTS.iter().filter(|c| conflict_implementation(c.id).0 == "gap").count(),
         "executable_only": CONFLICTS.iter().filter(|c| !c.inline).map(|c| c.id).collect::<Vec<_>>(),
-        "conflicts": CONFLICTS.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
-        "implemented_checks": [
-            {"id": "VideoSizeConflict", "source": "ISO-BMFF tkhd display size vs visual sample entry; AVI avih vs BITMAPINFOHEADER"},
-            {"id": "FormatConflict", "source": "AVI strh fccHandler vs strf biCompression"},
-            {"id": "FrameRateAndFieldOrderConflict", "source": "AVI avih microseconds-per-frame vs strh dwRate/dwScale"},
-            {"id": "FrameCountConflict", "source": "AVI avih total frames vs strh dwLength"},
-            {"id": "DurationConflict", "source": "AVI container duration vs strh-derived duration"},
-            {"id": "ColorPrimariesConflict", "source": "ISO-BMFF colr code unspecified/reserved/unknown"},
-            {"id": "ColorTransferCharacteristicsConflict", "source": "ISO-BMFF colr code unspecified/reserved/unknown"},
-            {"id": "ColorMatrixCoefficientsConflict", "source": "ISO-BMFF colr code unspecified/reserved/unknown"},
-            {"id": "missing-audio", "source": "declared audio tracks vs probe audio count (not one of the 20 documented IDs)"},
-            {"id": "missing-subtitle", "source": "declared/expected subtitles vs probe count (existing provider, not a documented ID)"}
+        "conflicts": conflicts,
+        "implemented_checks": implemented_checks,
+        "gaps": [
+            {"scope": "formats", "detail": "No independent container and essence values are parsed for WAV, Matroska, images, MPEG-PS, ASF, MXF or MPEG-TS yet; detectors for those containers emit nothing rather than guessing."},
+            {"scope": "MP4 video bit depth", "detail": "Container-side video bit depth is not compared within a single track because VisualSampleEntry.depth carries pixel-layout depth (24/32), not codec bit depth; bit depth is compared across video tracks via codec configuration boxes, and audio within-track via samplesize vs PCM fourcc."},
+            {"scope": "Audio/AVI sub-properties", "detail": "AVI sub-sampling, field order and language have no second parsed source; those detectors are MP4-only."},
+            {"scope": "direction", "detail": "The executable's PropertyContext 1 vs 2 side mapping is not labeled; OpenSight labels track/header-derived values 'container' and codec/bitstream/sample-entry values 'essence'."}
         ],
         "notes": [
             "The executable names 20 .Conflict identifiers; inspector.xml surfaces 14 inline and six exist only in the binary.",
             "Five full description templates are literal in the evidence (VideoSize, TimeScale, Language, FrameRateAndFieldOrder, CleanAperture); DurationConflict is documented only as the shared duration/ratio fragment and the remaining properties map to the shared '%s is %s' fragment family. Wording used for those findings is derived from the documented 'container says X, essence says Y' description.",
-            "The payload carries no tolerance, unit, comparison rule or per-container table (evidence gap 18); the concrete checks are clean-room heuristics over what the native probes parse.",
-            "No probe input exists yet for TimeScale, BitRate, BitDepth, Subsampling, ColorSpace (opaque ICC profiles), ColorPrimaries/Matrix/Transfer against a real essence value, Range, AlphaChannel, Language, Framerate, FieldOrder, PixelAspectRatio, CleanAperture; those specs are listed but emit no findings.",
+            "The payload carries no tolerance, unit, comparison rule or per-container table (evidence gap 18); the concrete checks are clean-room heuristics over what the native probes parse (bitrate 10%/5%, duration 1%/50 ms/20 ms, framerate 1%, PAR 2%).",
+            "Implemented detectors parse: ISO-BMFF tkhd/mvhd/mdhd/elng/stts/stsz/stsd/colr/pasp/clap/btrt/fiel and codec config (avcC SPS, hvcC, vpcC, av1C); AVI avih/strh/strf video and audio; GXF material/track fps.",
+            "FrameCountConflict, ColorSpaceConflict and FrameRateAndFieldOrderConflict are marked implemented_derived: the executable has no isolated comparison helper for them in the recovered aggregator.",
             "No literal missing-subtitle or timecode-discontinuity detector was found in the payload (evidence gap 17); those findings are OpenSight's own and are not among the 20 IDs."
         ]
     })
@@ -778,8 +962,76 @@ fn conflict_finding(out: &mut Vec<Finding>, id: &str, message: String) {
     out.push(Finding::warning(id, message));
 }
 
-/// ISO-BMFF: container `tkhd` display size vs visual sample-entry size, and colour
-/// codes that the container itself marks unspecified/reserved/unknown.
+fn reduce_ratio(mut a: u64, mut b: u64) -> (u64, u64) {
+    if a == 0 || b == 0 {
+        return (a, b);
+    }
+    let mut x = a;
+    let mut y = b;
+    while y != 0 {
+        let t = x % y;
+        x = y;
+        y = t;
+    }
+    a /= x;
+    b /= x;
+    (a, b)
+}
+
+fn relative_diff(a: f64, b: f64) -> f64 {
+    let max = a.abs().max(b.abs());
+    if max <= 0.0 {
+        0.0
+    } else {
+        (a - b).abs() / max
+    }
+}
+
+/// Compare a 3-letter `mdhd` language code against an `elng` extended tag
+/// (`en-US`, `eng`, ...). Conflicts only when the primary subtag disagrees.
+fn language_tag_differs(mdhd: &str, elng: &str) -> bool {
+    let short = mdhd.trim().to_ascii_lowercase();
+    let long = elng.trim().to_ascii_lowercase();
+    if short.len() != 3 || long.is_empty() {
+        return false;
+    }
+    if short == "und" || short == "```" {
+        return false;
+    }
+    let primary = long.split('-').next().unwrap_or("");
+    if primary.is_empty() || primary == "und" || primary == "```" {
+        return false;
+    }
+    if primary.len() >= 3 {
+        primary[..3] != short
+    } else {
+        // ISO 639-1 two-letter tag: compare against the first two letters of the
+        // ISO 639-2/T three-letter code (en <-> eng, fr <-> fra, de <-> deu).
+        !short.starts_with(primary)
+    }
+}
+
+fn config_family(config_box: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match config_box {
+        "avcC" => Some(("avc1", &["avc1", "avc3", "avc2", "avc4"])),
+        "hvcC" => Some(("hvc1", &["hvc1", "hev1"])),
+        "vpcC" => Some(("vp09", &["vp09"])),
+        "av1C" => Some(("av01", &["av01"])),
+        _ => None,
+    }
+}
+
+fn range_name(full: bool) -> &'static str {
+    if full {
+        "Full"
+    } else {
+        "Limited"
+    }
+}
+
+/// ISO-BMFF: container-declared track/display/colour/sample-entry fields compared
+/// against essence codec configuration (SPS/hvcC/vpcC/av1C), sample tables,
+/// `pasp`/`clap`/`btrt`/`fiel` boxes, and cross-track comparisons.
 fn iso_bmff_conflicts(info: &mp4::Mp4Info, out: &mut Vec<Finding>) {
     if let (Some(dw), Some(dh), Some(vw), Some(vh)) =
         (info.display_width, info.display_height, info.video_width, info.video_height)
@@ -851,14 +1103,21 @@ fn iso_bmff_conflicts(info: &mp4::Mp4Info, out: &mut Vec<Finding>) {
     }
 
     // Cross-track colour mismatch: when multiple video tracks carry explicit
-    // nclx/nclc codes, differing values between tracks are a container-level conflict.
+    // colour boxes, differing values between tracks are container-level conflicts.
     if info.video_colour.len() > 1 {
         let first = &info.video_colour[0];
-        if matches!(first.colour_type.as_str(), "nclx" | "nclc") {
-            for other in &info.video_colour[1..] {
-                if !matches!(other.colour_type.as_str(), "nclx" | "nclc") {
-                    continue;
-                }
+        for other in &info.video_colour[1..] {
+            if !first.colour_type.is_empty() && !other.colour_type.is_empty() && first.colour_type != other.colour_type {
+                conflict_finding(
+                    out,
+                    "ColorSpaceConflict",
+                    format!(
+                        "Conflict detected. Video track 1 says the color space is {}, but another video track says {}.",
+                        first.colour_type, other.colour_type
+                    ),
+                );
+            }
+            if matches!(first.colour_type.as_str(), "nclx" | "nclc") && matches!(other.colour_type.as_str(), "nclx" | "nclc") {
                 if let (Some(a), Some(b)) = (first.primaries, other.primaries) {
                     if conflict_value_differs(a as u32, b as u32, true) {
                         conflict_finding(
@@ -899,12 +1158,294 @@ fn iso_bmff_conflicts(info: &mp4::Mp4Info, out: &mut Vec<Finding>) {
                     }
                 }
             }
+            if let (Some(a), Some(b)) = (first.full_range, other.full_range) {
+                if a != b {
+                    conflict_finding(
+                        out,
+                        "RangeConflict",
+                        format!(
+                            "Conflict detected. Video track 1 says the range is {}, but another video track says {}.",
+                            range_name(a),
+                            range_name(b)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // Per-video-track container vs essence checks.
+    for (idx, vt) in info.video_track_info.iter().enumerate() {
+        let colour = info.video_colour.get(idx);
+        // Duration: tkhd (movie timescale) vs mdhd (media timescale).
+        if info.timescale > 0 {
+            if let (Some(td), Some(md), Some(mts)) = (vt.tkhd_duration, vt.media_duration, vt.media_timescale) {
+                if td > 0 && md > 0 && mts > 0 {
+                    let container_ms = td as f64 * 1000.0 / info.timescale as f64;
+                    let essence_ms = md as f64 * 1000.0 / mts as f64;
+                    let tolerance = (container_ms.max(essence_ms) * 0.01).max(50.0);
+                    if (container_ms - essence_ms).abs() > tolerance {
+                        conflict_finding(
+                            out,
+                            "DurationConflict",
+                            format!(
+                                "Conflict detected. The container says the duration is {:.0} ms, but the essence says it is {:.0} ms.",
+                                container_ms, essence_ms
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        // Frame count: stts sample count vs stsz sample count.
+        if let (Some(stts_samples), Some(stsz_samples)) = (vt.stts_samples, vt.stsz_samples) {
+            if stts_samples > 0 && stsz_samples > 0 && stts_samples != stsz_samples {
+                conflict_finding(
+                    out,
+                    "FrameCountConflict",
+                    format!(
+                        "Conflict detected. The container says the frame count is {stts_samples}, but the essence says it is {stsz_samples}."
+                    ),
+                );
+            }
+        }
+        // Format: sample-entry fourcc vs codec configuration box family.
+        if let Some(cfg) = &vt.codec_config {
+            if let Some((essence_fourcc, family)) = config_family(&cfg.config_box) {
+                if !family.contains(&vt.codec.as_str()) {
+                    conflict_finding(
+                        out,
+                        "FormatConflict",
+                        format!(
+                            "Conflict detected. The container says the format is {}, but the essence says it is {essence_fourcc}.",
+                            vt.codec
+                        ),
+                    );
+                }
+            }
+        }
+        // Bit rate: sample-table-derived average vs btrt average bitrate.
+        if let (Some(br), Some(computed)) = (&vt.bitrate, vt.sample_table_bitrate()) {
+            if br.avg_bitrate > 0 && computed > 0 {
+                let essence = br.avg_bitrate as f64;
+                let container = computed as f64;
+                if relative_diff(container, essence) > 0.10 {
+                    conflict_finding(
+                        out,
+                        "BitRateConflict",
+                        format!(
+                            "Conflict detected. The container says the bit rate is {computed} bit/s, but the essence says it is {} bit/s.",
+                            br.avg_bitrate
+                        ),
+                    );
+                }
+            }
+        }
+        // Range: colr nclx full_range vs AVC SPS VUI video_full_range_flag.
+        if let (Some(c), Some(cfg)) = (colour, &vt.codec_config) {
+            if let (Some(container_full), Some(essence_full)) = (c.full_range, cfg.video_full_range) {
+                if container_full != essence_full {
+                    conflict_finding(
+                        out,
+                        "RangeConflict",
+                        format!(
+                            "Conflict detected. The container says the range is {}, but the essence says it is {}.",
+                            range_name(container_full),
+                            range_name(essence_full)
+                        ),
+                    );
+                }
+            }
+        }
+        // Alpha: 32-bit sample-entry depth vs non-alpha codec fourcc.
+        if vt.depth == Some(32) && !mp4::codec_alpha_capable(&vt.codec) {
+            conflict_finding(
+                out,
+                "AlphaChannelConflict",
+                format!(
+                    "Conflict detected. The container says the alpha channel is present, but the essence says it is absent ({} has no alpha plane).",
+                    vt.codec
+                ),
+            );
+        }
+        // Language: mdhd 3-letter code vs elng extended tag.
+        if let (Some(lang), Some(elng)) = (vt.language.as_deref(), vt.extended_language.as_deref()) {
+            if language_tag_differs(lang, elng) {
+                conflict_finding(
+                    out,
+                    "LanguageConflict",
+                    format!(
+                        "Conflict detected. The container says the language is {lang}, but the essence says it is {elng}."
+                    ),
+                );
+            }
+        }
+        // Framerate: sample-table fps vs bitstream timing info fps.
+        if let (Some((sn, sd)), Some((tn, td))) = (vt.stts_fps(), vt.timing_fps()) {
+            if tn > 0 && td > 0 {
+                let container = sn as f64 / sd as f64;
+                let essence = tn as f64 / td as f64;
+                if relative_diff(container, essence) > 0.01 {
+                    let (cn, cd) = reduce_ratio(sn, sd);
+                    let (en, ed) = reduce_ratio(tn as u64, td as u64);
+                    conflict_finding(
+                        out,
+                        "FramerateConflict",
+                        format!(
+                            "Conflict detected. The container says the frame rate is {cn}:{cd}, but the essence says it is {en}:{ed}."
+                        ),
+                    );
+                }
+            }
+        }
+        // Field order: fiel box vs AVC SPS frame_mbs_only_flag.
+        if let (Some((fields, _order)), Some(cfg)) = (vt.field, &vt.codec_config) {
+            if let Some(progressive_only) = cfg.frame_mbs_only {
+                let container_interlaced = fields >= 2;
+                let essence_interlaced = !progressive_only;
+                if fields >= 1 && container_interlaced != essence_interlaced {
+                    conflict_finding(
+                        out,
+                        "FieldOrderConflict",
+                        format!(
+                            "Conflict detected. The container says the field order is {}, but the essence says it is {}.",
+                            if container_interlaced { "Interlaced" } else { "Progressive" },
+                            if essence_interlaced { "Interlaced" } else { "Progressive" }
+                        ),
+                    );
+                }
+            }
+        }
+        // Pixel aspect ratio: pasp vs display/sample-entry implied PAR.
+        if let (Some((h, v)), Some(tw), Some(th), Some(sw), Some(sh)) =
+            (vt.pixel_aspect, vt.tkhd_width, vt.tkhd_height, vt.width, vt.height)
+        {
+            if h > 0 && v > 0 && tw > 0 && th > 0 && sw > 0 && sh > 0 {
+                let implied_num = tw as f64 * sh as f64;
+                let implied_den = th as f64 * sw as f64;
+                let implied = implied_num / implied_den;
+                let essence = h as f64 / v as f64;
+                if relative_diff(implied, essence) > 0.02 {
+                    let (in_, id_) = reduce_ratio((tw as u64) * (sh as u64), (th as u64) * (sw as u64));
+                    let (eh, ev) = reduce_ratio(h as u64, v as u64);
+                    conflict_finding(
+                        out,
+                        "PixelAspectRatioConflict",
+                        format!(
+                            "Conflict detected. The container says the pixel aspect ratio is {in_}:{id_}, but the essence says it is {eh}:{ev}."
+                        ),
+                    );
+                }
+            }
+        }
+        // Clean aperture: clap aperture size vs tkhd display dimensions.
+        if let (Some(clap), Some(tw), Some(th)) = (&vt.clean_aperture, vt.tkhd_width, vt.tkhd_height) {
+            let (cw, ch) = clap.size();
+            if tw > 0 && th > 0 && cw > 0 && ch > 0 && ((tw as i64 - cw).abs() > 1 || (th as i64 - ch).abs() > 1) {
+                let sw = vt.width.unwrap_or(tw) as i64;
+                let sh = vt.height.unwrap_or(th) as i64;
+                let [l, t, r, b] = clap.rect(sw, sh);
+                conflict_finding(
+                    out,
+                    "CleanApertureConflict",
+                    format!(
+                        "Conflict detected. The container says the clean aperture is L:0,T:0,R:{tw},B:{th}, but the essence says it is L:{l},T:{t},R:{r},B:{b}."
+                    ),
+                );
+            }
+        }
+    }
+
+    // Cross-track bit depth / chroma subsampling from codec configuration boxes.
+    if info.video_track_info.len() > 1 {
+        let first = &info.video_track_info[0];
+        if let Some(first_cfg) = &first.codec_config {
+            for other in &info.video_track_info[1..] {
+                let Some(cfg) = &other.codec_config else { continue };
+                if let (Some(a), Some(b)) = (first_cfg.bit_depth_luma, cfg.bit_depth_luma) {
+                    if a != b {
+                        conflict_finding(
+                            out,
+                            "BitDepthConflict",
+                            format!(
+                                "Conflict detected. Video track 1 says the bit depth is {a} bit, but another video track says it is {b} bit."
+                            ),
+                        );
+                    }
+                }
+                if let (Some(a), Some(b)) = (first_cfg.chroma_format, cfg.chroma_format) {
+                    if a != b {
+                        let name = |c: u8| match c {
+                            0 => "4:0:0 (monochrome)",
+                            1 => "4:2:0",
+                            2 => "4:2:2",
+                            3 => "4:4:4",
+                            _ => "unknown",
+                        };
+                        conflict_finding(
+                            out,
+                            "SubsamplingConflict",
+                            format!(
+                                "Conflict detected. Video track 1 says the chroma subsampling is {}, but another video track says it is {}.",
+                                name(a),
+                                name(b)
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Audio tracks: media timescale vs sample rate, language, PCM bit depth.
+    for audio in &info.audio_track_info {
+        if let (Some(ts), Some(rate)) = (audio.media_timescale, audio.sample_rate) {
+            if ts > 0 && rate > 0 && ts != rate {
+                conflict_finding(
+                    out,
+                    "TimeScaleConflict",
+                    format!(
+                        "Conflict detected. The container says the time scale is {ts}, but the essence says it is {rate}."
+                    ),
+                );
+            }
+        }
+        if let (Some(lang), Some(elng)) = (audio.language.as_deref(), audio.extended_language.as_deref()) {
+            if language_tag_differs(lang, elng) {
+                conflict_finding(
+                    out,
+                    "LanguageConflict",
+                    format!(
+                        "Conflict detected. The container says the language is {lang}, but the essence says it is {elng}."
+                    ),
+                );
+            }
+        }
+        let implied = match audio.codec.as_str() {
+            "sowt" | "twos" | "in16" | "raw " | "NONE" => Some(16u16),
+            "in24" => Some(24),
+            "in32" | "fl32" => Some(32),
+            "fl64" => Some(64),
+            _ => None,
+        };
+        if let (Some(sample_size), Some(essence)) = (audio.sample_size, implied) {
+            if sample_size > 0 && sample_size != essence {
+                conflict_finding(
+                    out,
+                    "BitDepthConflict",
+                    format!(
+                        "Conflict detected. The sample entry says the bit depth is {sample_size} bit, but the {} essence says it is {essence} bit.",
+                        audio.codec
+                    ),
+                );
+            }
         }
     }
 }
 
 /// AVI: `avih` (container main header) compared with the first video stream header
-/// (`strh` rate/scale/length/handler) and `strf` BITMAPINFOHEADER (essence).
+/// (`strh` rate/scale/length/handler), `strf` BITMAPINFOHEADER (essence), and
+/// audio `strh`/WAVEFORMATEX pairs.
 fn avi_conflicts(a: &avi::AviInfo, out: &mut Vec<Finding>) {
     if a.width > 0
         && a.height > 0
@@ -974,6 +1515,53 @@ fn avi_conflicts(a: &avi::AviInfo, out: &mut Vec<Finding>) {
             );
         }
     }
+    for audio in &a.audio_track_info {
+        // Bit rate: stream header dwRate/dwScale (bytes/s) vs WAVEFORMATEX nAvgBytesPerSec.
+        if audio.strh_scale > 0 && audio.strh_rate > 0 && audio.avg_bytes_per_sec > 0 {
+            let container_bps = audio.strh_rate as f64 / audio.strh_scale as f64 * 8.0;
+            let essence_bps = audio.avg_bytes_per_sec as f64 * 8.0;
+            if relative_diff(container_bps, essence_bps) > 0.05 {
+                conflict_finding(
+                    out,
+                    "BitRateConflict",
+                    format!(
+                        "Conflict detected. The container says the bit rate is {:.0} bit/s, but the essence says it is {:.0} bit/s.",
+                        container_bps, essence_bps
+                    ),
+                );
+            }
+        }
+        // Bit depth: PCM block align vs WAVEFORMATEX wBitsPerSample.
+        if audio.format_tag == 1 && audio.channels > 0 && audio.bits_per_sample > 0 && audio.block_align > 0 {
+            let expected = (audio.channels as u32 * audio.bits_per_sample as u32 + 7) / 8;
+            if audio.block_align as u32 != expected {
+                let implied = (audio.block_align as u32 * 8) / audio.channels as u32;
+                conflict_finding(
+                    out,
+                    "BitDepthConflict",
+                    format!(
+                        "Conflict detected. The container says the bit depth is {implied} bit, but the essence says it is {} bit.",
+                        audio.bits_per_sample
+                    ),
+                );
+            }
+        }
+    }
+    // Uncompressed 32-bit video frames (container biBitCount) handled by a
+    // non-alpha compressed codec: the depth implies alpha, the codec has none.
+    if a.essence_bit_count == 32
+        && !a.video_compression.is_empty()
+        && !mp4::codec_alpha_capable(&a.video_compression)
+    {
+        conflict_finding(
+            out,
+            "AlphaChannelConflict",
+            format!(
+                "Conflict detected. The container says the alpha channel is present (32-bit frames), but the essence says it is absent ({} has no alpha plane).",
+                a.video_compression
+            ),
+        );
+    }
 }
 
 /// Container-vs-essence conflict detectors over what the native probes expose:
@@ -995,6 +1583,24 @@ impl AnalysisProvider for ConflictProvider {
         match &media {
             MediaProbe::IsoBmff(info) => iso_bmff_conflicts(info, &mut out),
             MediaProbe::Avi(info) => avi_conflicts(info, &mut out),
+            MediaProbe::Gxf(g) => {
+                if g.fps_num > 0 && g.fps_den > 0 {
+                    for t in g.tracks.iter().filter(|t| t.media == "video" && t.fps_num > 0 && t.fps_den > 0) {
+                        let container = g.fps_num as f64 / g.fps_den as f64;
+                        let essence = t.fps_num as f64 / t.fps_den as f64;
+                        if relative_diff(container, essence) > 0.01 {
+                            conflict_finding(
+                                &mut out,
+                                "FramerateConflict",
+                                format!(
+                                    "Conflict detected. The container says the frame rate is {}:{}, but the essence says it is {}:{}.",
+                                    g.fps_num, g.fps_den, t.fps_num, t.fps_den
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         if let Some(doc) = ctx.document {

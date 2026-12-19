@@ -21,6 +21,9 @@
 //! * `POST /api/itunes/validate` `{"package": {...}, "media"?: {...}}` — iTunes Store
 //!   Package metadata/profile validation report.
 //! * `GET /api/conflicts/schema` — the 20 documented container-vs-essence conflict IDs.
+//! * `POST /api/properties/editability` — DProperty editability bits per property.
+//! * `POST /api/transcode` also accepts a `tone_map` option that runs the CPU LUT
+//!   tone-map over decoded frames (FFmpeg rawvideo pipes).
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -336,6 +339,10 @@ impl UiState {
                 "GET" => Response::json(200, crate::analysis::conflict_schema_json()),
                 _ => method_not_allowed("GET"),
             },
+            "/api/properties/editability" => match method.as_str() {
+                "POST" => Self::api_properties_editability(&req.body),
+                _ => method_not_allowed("POST"),
+            },
             "/api/media" => match method.as_str() {
                 "GET" => Self::api_media(query, req.header("range")),
                 _ => method_not_allowed("GET"),
@@ -538,6 +545,37 @@ impl UiState {
             if !std::path::Path::new(input).is_file() {
                 return Err(ApiError::new(404, format!("input file not found: {input}")));
             }
+            if let Some(tm) = v.get("tone_map").filter(|tm| !tm.is_null()) {
+                let cfg = parse_tone_map_option(tm)?;
+                let report = crate::ffmpeg::transcode_tone_map_cpu(input, output, &cfg, &args)
+                    .map_err(|e| ApiError::new(422, e))?;
+                let size = report.get("size").cloned().unwrap_or(Value::Null);
+                let transfer_name = match cfg.transfer {
+                    crate::tone_map_cpu::TransferFn::Sdr => "sdr",
+                    crate::tone_map_cpu::TransferFn::Pq => "pq",
+                    crate::tone_map_cpu::TransferFn::Hlg => "hlg",
+                };
+                return Ok(json!({
+                    "kind": "transcoded",
+                    "input": input,
+                    "output": output,
+                    "args": args,
+                    "size": size,
+                    "toneMap": {
+                        "applied": true,
+                        "path": "cpu-lut",
+                        "transfer": transfer_name,
+                        "maxDisplayLuminance": cfg.opts.max_display_luminance,
+                        "hlgGamma": cfg.opts.hlg_gamma,
+                        "flag5": cfg.flag5,
+                        "applyMatrix": cfg.apply_matrix,
+                        "frames": report["frames"],
+                        "width": report["width"],
+                        "height": report["height"],
+                        "frameRate": report["frameRate"],
+                    },
+                }));
+            }
             crate::ffmpeg::transcode(input, output, &args)
                 .map_err(|e| ApiError::new(422, e))?;
             let size = std::fs::metadata(output).ok().map(|m| m.len());
@@ -649,6 +687,17 @@ impl UiState {
         api_result(result)
     }
 
+    /// `POST /api/properties/editability` — apply the recovered DProperty
+    /// editability bits (`flags` at +0xc4 bit 0 = read-only, `populated` byte at
+    /// +0xc0, `aux_c2` at +0xc2) to one property or a `properties` array.
+    fn api_properties_editability(body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            crate::dproperty::parse_editability_request(&v).map_err(ApiError::bad_request)
+        })();
+        api_result(result)
+    }
+
     /// `POST /api/itunes/validate` — validate a package object (and optional media
     /// summary) against the clean-room iTunes Store Package profiles/rules.
     fn api_itunes_validate(body: &[u8]) -> Response {
@@ -683,6 +732,69 @@ impl UiState {
             }
         }
     }
+}
+
+/// Parse the `tone_map` option of `POST /api/transcode`:
+/// `{"transfer": "pq"|"hlg"|"sdr"|1|2|0, "max_display_luminance"?: 1000.0,
+///   "hlg_gamma"?: 1.2, "flag5"?: 0, "apply_matrix"?: true}`.
+fn parse_tone_map_option(tm: &Value) -> Result<crate::ffmpeg::CpuToneMapOptions, ApiError> {
+    let obj = tm
+        .as_object()
+        .ok_or_else(|| ApiError::bad_request("\"tone_map\" must be an object"))?;
+    use crate::tone_map_cpu::{ToneMapOptions, TransferFn};
+    let transfer = match obj.get("transfer") {
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "sdr" => TransferFn::Sdr,
+            "pq" => TransferFn::Pq,
+            "hlg" => TransferFn::Hlg,
+            _ => return Err(ApiError::bad_request("tone_map.transfer must be sdr, pq or hlg")),
+        },
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(0) => TransferFn::Sdr,
+            Some(1) => TransferFn::Pq,
+            Some(2) => TransferFn::Hlg,
+            _ => return Err(ApiError::bad_request("tone_map.transfer must be 0, 1 or 2")),
+        },
+        _ => return Err(ApiError::bad_request("tone_map.transfer is required (sdr, pq or hlg)")),
+    };
+    let max_display_luminance = match obj.get("max_display_luminance") {
+        None | Some(Value::Null) => 1000.0f32,
+        Some(Value::Number(n)) => {
+            let f = n.as_f64().filter(|f| f.is_finite()).ok_or_else(|| ApiError::bad_request("tone_map.max_display_luminance must be a finite number"))? as f32;
+            if !(f.is_finite() && f > 0.0) {
+                return Err(ApiError::bad_request("tone_map.max_display_luminance must be positive"));
+            }
+            f
+        }
+        _ => return Err(ApiError::bad_request("tone_map.max_display_luminance must be a number")),
+    };
+    let hlg_gamma = match obj.get("hlg_gamma") {
+        None | Some(Value::Null) => 1.2f32,
+        Some(Value::Number(n)) => {
+            let f = n.as_f64().filter(|f| f.is_finite()).ok_or_else(|| ApiError::bad_request("tone_map.hlg_gamma must be a finite number"))? as f32;
+            if !(f.is_finite() && f > 0.0) {
+                return Err(ApiError::bad_request("tone_map.hlg_gamma must be positive"));
+            }
+            f
+        }
+        _ => return Err(ApiError::bad_request("tone_map.hlg_gamma must be a number")),
+    };
+    let flag5 = match obj.get("flag5") {
+        None | Some(Value::Null) => 0u8,
+        Some(Value::Number(n)) => n.as_u64().filter(|v| *v <= 255).ok_or_else(|| ApiError::bad_request("tone_map.flag5 must be 0..255"))? as u8,
+        _ => return Err(ApiError::bad_request("tone_map.flag5 must be a number")),
+    };
+    let apply_matrix = match obj.get("apply_matrix") {
+        None | Some(Value::Null) => transfer != TransferFn::Sdr,
+        Some(Value::Bool(b)) => *b,
+        _ => return Err(ApiError::bad_request("tone_map.apply_matrix must be a boolean")),
+    };
+    Ok(crate::ffmpeg::CpuToneMapOptions {
+        transfer,
+        opts: ToneMapOptions { max_display_luminance, hlg_gamma },
+        flag5,
+        apply_matrix,
+    })
 }
 
 fn api_result(result: Result<Value, ApiError>) -> Response {

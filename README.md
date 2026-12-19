@@ -127,24 +127,52 @@ independent values:
 
 - `VideoSizeConflict` — ISO-BMFF `tkhd` display size vs visual sample-entry size; AVI `avih`
   vs `BITMAPINFOHEADER` dimensions.
-- `FormatConflict` — AVI `strh.fccHandler` vs `strf.biCompression`.
-- `FrameRateAndFieldOrderConflict` — AVI `avih` microseconds-per-frame vs `strh` dwRate/dwScale.
-- `FrameCountConflict` / `DurationConflict` — AVI `avih` frame count/duration vs `strh`
-  dwLength-derived values.
-- `ColorPrimariesConflict`, `ColorTransferCharacteristicsConflict`,
+- `DurationConflict` / `FrameCountConflict` — AVI `avih`/`strh` values; ISO-BMFF `tkhd` vs
+  `mdhd` duration and `stts` vs `stsz` sample counts.
+- `TimeScaleConflict` — ISO-BMFF audio `mdhd` media timescale vs sample-entry sample rate.
+- `FormatConflict` — AVI `strh.fccHandler` vs `strf.biCompression`; ISO-BMFF sample-entry fourcc
+  vs codec configuration box family (`avcC`/`hvcC`/`vpcC`/`av1C`).
+- `BitRateConflict` — AVI audio `strh` rate vs WAVEFORMATEX `nAvgBytesPerSec`; ISO-BMFF `btrt`
+  average bitrate vs `stsz`-derived bitrate.
+- `BitDepthConflict` — ISO-BMFF audio `samplesize` vs PCM codec fourcc, cross-track codec bit
+  depth from `avcC` SPS / `hvcC` / `vpcC` / `av1C`; AVI PCM block align vs `wBitsPerSample`.
+- `SubsamplingConflict` — cross-track chroma format from ISO-BMFF codec configuration boxes.
+- `ColorSpaceConflict` — opaque ICC `prof`/`rICC` colour boxes and cross-track `colr` type
+  mismatch; `ColorPrimariesConflict`, `ColorTransferCharacteristicsConflict`,
   `ColorMatrixCoefficientsConflict` — ISO-BMFF `colr` codes that are unspecified, reserved or
-  unknown.
+  unknown plus cross-track mismatches.
+- `RangeConflict` — ISO-BMFF `colr` nclx full-range flag vs AVC SPS VUI `video_full_range_flag`
+  and cross-track range mismatch.
+- `AlphaChannelConflict` — 32-bit sample-entry depth / AVI 32-bit frames vs a non-alpha codec.
+- `LanguageConflict` — ISO-BMFF `mdhd` 3-letter language vs `elng` extended tag.
+- `FramerateConflict` — ISO-BMFF `stts`-derived frame rate vs SPS VUI timing; GXF track fps vs
+  material fps. `FrameRateAndFieldOrderConflict` — AVI `avih` vs `strh` rate/scale.
+- `FieldOrderConflict` — ISO-BMFF `fiel` field count vs AVC SPS `frame_mbs_only_flag`.
+- `PixelAspectRatioConflict` — ISO-BMFF `pasp` vs PAR implied by `tkhd` and sample-entry sizes.
+- `CleanApertureConflict` — ISO-BMFF `clap` aperture vs `tkhd` display dimensions.
 - `missing-audio` (OpenSight's own id, not one of the 20): declared audio tracks vs probe audio
   count; `missing-subtitle` stays in its existing provider.
 
-Honest gaps: no probe exposes independent container/essence values yet for `TimeScale`,
-`BitRate`, `BitDepth`, `Subsampling`, `ColorSpace` (opaque ICC `colr` types are not evaluated),
-`Range`, `AlphaChannel`, `Language`, `Framerate`, `FieldOrder`, `PixelAspectRatio`, or
-`CleanAperture`, so those specs are listed but emit nothing. The payload has no tolerance or
-per-container rule table (evidence gap 18); thresholds here are clean-room heuristics (AVI
-frame rate within 1 %, duration within max(1 %, 20 ms), exact dimensions/frame count).
-`GET /api/conflicts/schema` returns the 20 IDs, inline flags, template status/offsets,
-implemented checks and gap notes.
+The payload has no tolerance or per-container rule table (evidence gap 18); thresholds here
+are clean-room heuristics (frame rate within 1 %, duration within max(1 %, 20–50 ms), bitrate
+within 5–10 %, PAR within 2 %, exact dimensions/frame count). `GET /api/conflicts/schema`
+returns the 20 IDs with per-ID `implemented`, `implementation_status`
+(`implemented` / `implemented_derived`), detector source/formats, plus gap notes. Remaining
+gaps: WAV/Matroska/images/MPEG-PS/ASF/MXF/MPEG-TS have no independent container/essence
+pair detectors yet, and the container-vs-essence direction is a labeling convention.
+
+## Native container probes
+
+- **MPEG-TS** (`mpegts.rs`) parses PAT/PMT, stream types and descriptors (ISO 639 language,
+  registration), PES packet starts per PID, PCR samples from adaptation fields, and SCTE-35
+  `splice_info_section` presence/event counts. `inspect` exposes `streams`, `pesCounts`,
+  `pcrSamples`/`pcrPid`, `scte35`; ContainerSanity adds `ts-no-pcr` (PES without PCR),
+  `ts-stream-language`, `ts-scte35` and unknown-stream-type warnings.
+- **ISO-BMFF** (`mp4.rs`) additionally parses `mdhd`/`elng`/`stts`/`stsz`/`pasp`/`clap`/
+  `btrt`/`fiel` and codec configuration (`avcC` SPS, `hvcC`, `vpcC`, `av1C`), exposed under
+  `videoTracks`/`audioTracks` in `inspect_json`.
+- **AVI** (`avi.rs`) additionally reads audio `strh` timing/sample-size fields, WAVEFORMATEX
+  `nAvgBytesPerSec`/`nBlockAlign`, and the video `biBitCount`.
 
 ## Web GUI
 
@@ -243,7 +271,9 @@ inspected at startup). `ui/index.html`, `ui/app.js` and `ui/style.css` are embed
 | `POST /api/hdr` `{"transfer":"pq\|hlg","rgb":[r,g,b]}` | `{"kind":"hdr tone map","transfer","input","output","config"}` |
 | `GET /api/media?path=...` | local media bytes with extension-based Content-Type, `Accept-Ranges: bytes`, single-range `Range: bytes=…` → `206` + `Content-Range` (`200` full, `416` unsatisfiable, 512 MiB cap) |
 | `GET /api/frame?path=...&t=<secs>` | one PNG frame extracted via the optional FFmpeg bridge (`image/png`; `422` when FFmpeg is absent/fails, `404` missing file, `400` bad `t`) |
-| `POST /api/transcode` `{"input","output","args":["..."]}` | runs the optional FFmpeg bridge and returns `{"kind":"transcoded","input","output","args","size"}` (`404` missing input, `422` ffmpeg failure) |
+| `POST /api/transcode` `{"input","output","args":["..."],"tone_map"?:{...}}` | runs the optional FFmpeg bridge and returns `{"kind":"transcoded","input","output","args","size"}` (`404` missing input, `422` ffmpeg failure). With `tone_map` (`transfer` `sdr`/`pq`/`hlg`, optional `max_display_luminance`, `hlg_gamma`, `flag5`, `apply_matrix`) decoded frames are piped as rawvideo through the CPU half-float LUT and re-encoded, returning `toneMap` (`applied`, `path: "cpu-lut"`, `frames`, …) |
+| `POST /api/itunes/build` `{"name","provider","locale","assets":[...],"chapters"?:[...],"timecode_format"?,...}` | builds an `.itmsp` folder with `metadata.xml` (assets, crop/accessibility attributes, chapters/timecode format, artwork MD5s, comment/locale/provider/vendor) and returns `ok`, `metadata_path`, `metadata_xml`, `assets`, `chapters`, `warnings` |
+| `POST /api/properties/editability` `{"flags","populated","aux_c2"?,"name"?}` or `{"properties":[...]}` | DProperty editability report per property (`isCorrectType`, `isReadOnly` = bit 0 of flags, `populated`, `editable`, `state`, `afterClear`) |
 | `POST /api/loudness` `{"path":"..."}` | ITU-R BS.1770-4 report (`kind: "loudness"`, `integrated_lufs`, `momentary_max_lufs`, `short_term_max_lufs`, `ungated_lufs`, `relative_gate_lufs`, block counts, `gating`, `notes`, `path`; `404` unreadable, `422` unsupported WAV) |
 | `POST /api/itunes/validate` `{"package":{...},"media":{...}?}` | iTunes Store Package validation report (`kind: "itunes validation"`, `ok`, `profile`, `violation count`, `summary`, `violations`; validation failures are still HTTP `200`, malformed bodies `400`) |
 | `GET /api/conflicts/schema` | the 20 documented conflict IDs with `inline`, `template`, `template_status`, `evidence_offset`, plus `implemented_checks` and gap `notes` |
@@ -259,12 +289,13 @@ port/usage, `2` unreadable warm-up file, `3` malformed media, `6` port already b
   forward/backward and chapter/flag navigation remain Engine protocol commands without a local
   frame-stepping implementation.
 - Inspector tables stay honest: MP4 `colr` colour metadata, MP4 audio sample-entry channels/rate
-  and subtitle codecs, and AVI video fourcc + audio channels/rate/bits are now real probe values
-  (shown as `—` only when the box/chunk is absent). Still not reported by the native probes:
-  MP4 bit depth/chroma subsampling derived from bitstream headers, HDR mastering display / MaxCLL,
-  language tags, chapters, timecode tracks, per-frame flags, and colour/channel details for
-  Matroska/MPEG-TS. Frame rate is only exact when the probe reports it (AVI); otherwise stepping
-  assumes 25 fps and the UI says so.
+  and subtitle codecs, MP4 `videoTracks` details (codec config bit depth/chroma/range, `pasp`,
+  `clap`, `btrt`, `fiel`, `mdhd`/`elng` language, `stts` fps), AVI video fourcc + audio
+  channels/rate/bits, and deep MPEG-TS stream/descriptor/PCR/PES/SCTE-35 fields are real probe
+  values (shown as `—` only when the box/chunk is absent). Still not reported by the native
+  probes: HDR mastering display / MaxCLL, chapters, timecode tracks, per-frame flags, Matroska
+  colour/channel details. Frame rate is exact when the probe reports it (AVI/MP4); otherwise
+  stepping assumes 25 fps and the UI says so.
 - Timeline GOP / datarate / audio-waveform layers are not decoded; the strip provides the real
   ruler, zoom, display-mode readout, click-to-seek and live playhead. Scopes render live audio
   while playing and frame-pixel derived plots when paused/silent.
@@ -283,6 +314,7 @@ port/usage, `2` unreadable warm-up file, `3` malformed media, `6` port already b
     cargo run --bin opensight -- task "legacy-scheme://server?port=8765&file=clip.mp4" # XML task + Engine replies
     cargo run --bin opensight -- loudness <file.wav>            # BS.1770-4 loudness JSON
     cargo run --bin opensight -- itunes-validate package.json   # iTunes package validation JSON
+    cargo run --bin opensight -- itunes-build spec.json [out_dir] # build .itmsp folder + metadata.xml
 
 ## License
 

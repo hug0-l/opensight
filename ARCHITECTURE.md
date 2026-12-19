@@ -15,7 +15,9 @@
 - `src/ui.rs` + `ui/` — embedded Web GUI (`index.html`, `app.js`, `style.css` via
   `include_str!`) and a std-only loopback HTTP server: `GET /`, `/ui/app.js`, `/ui/style.css`,
   `/api/state`, `/api/conflicts/schema`; `POST /api/inspect`, `/api/command`, `/api/hdr`,
-  `/api/loudness`, `/api/itunes/validate`. Request bodies are capped,
+  `/api/loudness`, `/api/itunes/validate`, `/api/itunes/build`, `/api/properties/editability`,
+  `/api/transcode` (optional `tone_map` runs the CPU half-float LUT over FFmpeg rawvideo frames).
+  Request bodies are capped,
   one thread per connection, `Connection: close`, CSP `default-src 'none'` (self-only assets).
   `/api/state` also carries an `engine` session summary (document video props, track labels,
   captions, stream/loop/gutter flags, server port); `/api/inspect` adds file timestamps.

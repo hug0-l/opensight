@@ -27,15 +27,27 @@ pub struct AviInfo {
     /// `strf` BITMAPINFOHEADER `biWidth` / `|biHeight|` of the first video stream.
     pub essence_width: u32,
     pub essence_height: u32,
+    /// `strf` BITMAPINFOHEADER `biBitCount` of the first video stream.
+    pub essence_bit_count: u16,
 }
 
-/// WAVEFORMATEX fields from an AVI audio stream `strf` chunk.
+/// WAVEFORMATEX fields from an AVI audio stream `strf` chunk plus the matching
+/// stream header (`strh`) timing fields.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AviAudioInfo {
     pub format_tag: u16,
     pub channels: u16,
     pub sample_rate: u32,
     pub bits_per_sample: u16,
+    /// WAVEFORMATEX `nAvgBytesPerSec`.
+    pub avg_bytes_per_sec: u32,
+    /// WAVEFORMATEX `nBlockAlign`.
+    pub block_align: u16,
+    /// `strh` `dwScale`/`dwRate`/`dwLength`/`dwSampleSize` of this audio stream.
+    pub strh_scale: u32,
+    pub strh_rate: u32,
+    pub strh_length: u32,
+    pub strh_sample_size: u32,
 }
 
 fn le16(d: &[u8], o: usize) -> Option<u16> {
@@ -59,7 +71,7 @@ fn is_blank(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == 0 || b == b' ')
 }
 
-fn parse_strf(kind: &[u8; 4], strf: &[u8]) -> Option<AviAudioInfo> {
+fn parse_strf(kind: &[u8; 4], strf: &[u8], strh: &[u8]) -> Option<AviAudioInfo> {
     if kind != b"auds" || strf.len() < 16 {
         return None;
     }
@@ -68,6 +80,12 @@ fn parse_strf(kind: &[u8; 4], strf: &[u8]) -> Option<AviAudioInfo> {
         channels: le16(strf, 2).unwrap_or(0),
         sample_rate: le32(strf, 4).unwrap_or(0),
         bits_per_sample: le16(strf, 14).unwrap_or(0),
+        avg_bytes_per_sec: le32(strf, 8).unwrap_or(0),
+        block_align: le16(strf, 12).unwrap_or(0),
+        strh_scale: if strh.len() >= 36 { le32(strh, 20).unwrap_or(0) } else { 0 },
+        strh_rate: if strh.len() >= 36 { le32(strh, 24).unwrap_or(0) } else { 0 },
+        strh_length: if strh.len() >= 36 { le32(strh, 32).unwrap_or(0) } else { 0 },
+        strh_sample_size: if strh.len() >= 48 { le32(strh, 44).unwrap_or(0) } else { 0 },
     })
 }
 
@@ -125,11 +143,14 @@ fn parse_strl(body: &[u8], info: &mut AviInfo) {
                         info.essence_height = h;
                     }
                 }
+                if strf.len() >= 16 {
+                    info.essence_bit_count = le16(strf, 14).unwrap_or(0);
+                }
             }
         }
         b"auds" => {
             info.audio_streams += 1;
-            info.audio_track_info.push(parse_strf(b"auds", strf).unwrap_or_default());
+            info.audio_track_info.push(parse_strf(b"auds", strf, strh_chunk).unwrap_or_default());
         }
         b"txts" => info.text_streams += 1,
         _ => {}

@@ -798,6 +798,33 @@
     return button;
   }
 
+  /* DProperty editability bits (recovered IL): IsCorrectType is always true;
+     IsReadOnly is bit 0 of the flags byte at +0xc4; Populated is the byte at +0xc0. */
+  function dpropertyEditability(populated, flags) {
+    const populatedByte = Number(populated) & 0xff;
+    const flagsByte = Number(flags) & 0xff;
+    const isReadOnly = (flagsByte & 1) !== 0;
+    return {
+      isCorrectType: true,
+      isReadOnly,
+      populated: populatedByte !== 0,
+      editable: !isReadOnly,
+      flags: flagsByte,
+      populatedByte,
+    };
+  }
+
+  function dpropertyBadge(info) {
+    const badge = el('span', 'dprop-badge ' + (info.editable ? 'is-editable' : 'is-readonly'),
+      info.editable ? 'Editable' : 'Read-only');
+    badge.dataset.dpropReadonly = info.isReadOnly ? 'true' : 'false';
+    badge.dataset.dpropPopulated = info.populated ? 'true' : 'false';
+    badge.title = info.isReadOnly
+      ? 'DProperty IsReadOnly: bit 0 of flags (+0xc4) is set'
+      : 'DProperty IsReadOnly: bit 0 of flags (+0xc4) is clear';
+    return badge;
+  }
+
   function valueNode(value, opts) {
     // Read-only value pill. Unsupported fields stay plain pills in Edit mode too
     // (real session edits live under Video ▸ Engine Session Edit).
@@ -816,6 +843,11 @@
     if (options.node instanceof Node) cell.append(options.node);
     else cell.append(valueNode(value, { label, editable: options.editable === true }));
     if (options.badge) cell.append(conflictBadge(options.badge));
+    if (options.editable === true && view.inspectorMode === 'edit') {
+      const hasValue = value !== null && value !== undefined && value !== '';
+      // Native probe-backed cells are read-only (flags +0xc4 bit 0 = 1).
+      cell.append(dpropertyBadge(dpropertyEditability(hasValue ? 1 : 0, 1)));
+    }
     row.append(cell);
     return row;
   }
@@ -933,7 +965,14 @@
     }
 
     if (isEdit) {
-      body.append(el('div', 'insp-mode-note', 'Edit mode — fields marked with a dashed border are read-only in this build (hover for details). The Engine session crop/size controls under Video are live.'));
+      body.append(el('div', 'insp-mode-note', 'Edit mode — fields marked with a dashed border are read-only in this build (hover for details). Editability follows DProperty: IsReadOnly is bit 0 of flags (+0xc4), Populated is the byte at +0xc0. The Engine session crop/size controls under Video are live.'));
+      const legend = el('div', 'dprop-legend');
+      legend.dataset.dpropLegend = '1';
+      const editableSample = dpropertyBadge(dpropertyEditability(1, 0));
+      const readOnlySample = dpropertyBadge(dpropertyEditability(1, 1));
+      legend.append(el('span', 'insp-label', 'DProperty:'), editableSample, readOnlySample,
+        el('span', 'dprop-note', 'flags +0xc4 bit 0 = read-only; +0xc0 = populated'));
+      body.append(legend);
     }
 
     const builders = {
