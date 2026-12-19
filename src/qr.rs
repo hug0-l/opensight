@@ -1,20 +1,68 @@
-//! Pure-Rust QR Code (Model 2) encoder — byte mode, error-correction level L,
-//! versions 1–9 (up to 230 bytes of payload).
+//! Pure-Rust QR Code (Model 2) encoder — byte mode, ECC levels L/M/Q/H,
+//! versions 1–40 (all standard sizes, auto-selected by payload length).
 //!
-//! Used by the test-signal renderer for the QR overlay. The implementation
-//! follows ISO/IEC 18004: byte-mode data encoding, Reed–Solomon error
-//! correction over GF(2^8) with primitive polynomial 0x11D, function patterns
-//! (finders, separators, timing, alignment, dark module, format/version info),
-//! all eight data masks with the standard penalty score, and codeword
-//! interleaving for multi-block versions.
+//! Follows ISO/IEC 18004: byte-mode data encoding (8-bit count for versions
+//! 1–9, 16-bit count for versions 10–40), optional UTF-8 ECI (assignment 26)
+//! header, Reed–Solomon error correction over GF(2^8) with primitive
+//! polynomial 0x11D, block splitting/grouping and interleaving for all versions,
+//! function patterns (finders, separators, timing, alignment, dark module,
+//! format/version information), all eight data masks and the standard penalty
+//! score.
+
+/// Error-correction level (format bits: L=01, M=00, Q=11, H=10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QrEcc {
+    L,
+    M,
+    Q,
+    H,
+}
+
+impl QrEcc {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "l" | "low" => Some(Self::L),
+            "m" | "medium" => Some(Self::M),
+            "q" | "quartile" => Some(Self::Q),
+            "h" | "high" => Some(Self::H),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::L => "L",
+            Self::M => "M",
+            Self::Q => "Q",
+            Self::H => "H",
+        }
+    }
+    fn index(self) -> usize {
+        match self {
+            Self::L => 0,
+            Self::M => 1,
+            Self::Q => 2,
+            Self::H => 3,
+        }
+    }
+    fn format_indicator(self) -> u16 {
+        match self {
+            Self::L => 0b01,
+            Self::M => 0b00,
+            Self::Q => 0b11,
+            Self::H => 0b10,
+        }
+    }
+}
 
 /// A rendered QR matrix (`size × size`, dark = true).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QrCode {
     pub version: u8,
+    pub ecc: QrEcc,
     pub mask: u8,
     pub size: usize,
     pub modules: Vec<bool>,
+    pub eci: bool,
 }
 
 impl QrCode {
@@ -23,33 +71,32 @@ impl QrCode {
     }
 }
 
-/// (size, total data codewords, EC codewords per block, block count) for ECC level L.
-const VERSIONS: [(usize, usize, usize, usize); 9] = [
-    (21, 19, 7, 1),
-    (25, 34, 10, 1),
-    (29, 55, 15, 1),
-    (33, 80, 20, 1),
-    (37, 108, 26, 1),
-    (41, 136, 18, 2),
-    (45, 156, 20, 2),
-    (49, 194, 24, 2),
-    (53, 232, 30, 2),
+/// Error-correction codewords per block, indexed by [ECC][version].
+const ECC_CODEWORDS_PER_BLOCK: [[u8; 41]; 4] = [
+    // L
+    [0, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30, 22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+    // M
+    [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28],
+    // Q
+    [0, 13, 22, 18, 26, 18, 24, 18, 22, 20, 24, 28, 26, 24, 20, 30, 24, 28, 28, 26, 30, 28, 30, 30, 30, 30, 28, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
+    // H
+    [0, 17, 28, 22, 16, 22, 28, 26, 26, 24, 28, 24, 28, 22, 24, 24, 30, 28, 28, 26, 28, 30, 24, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30],
 ];
 
-/// Alignment pattern centre coordinates per version (1..=9).
-const ALIGN: [&[usize]; 9] = [
-    &[],
-    &[6, 18],
-    &[6, 22],
-    &[6, 26],
-    &[6, 30],
-    &[6, 34],
-    &[6, 22, 38],
-    &[6, 24, 42],
-    &[6, 26, 46],
+/// Number of error-correction blocks, indexed by [ECC][version].
+const NUM_ERROR_CORRECTION_BLOCKS: [[u8; 41]; 4] = [
+    // L
+    [0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16, 17, 18, 19, 19, 20, 21, 22, 24, 25],
+    // M
+    [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49],
+    // Q
+    [0, 1, 1, 2, 2, 4, 4, 6, 6, 8, 8, 8, 10, 12, 16, 12, 17, 16, 18, 21, 20, 23, 23, 25, 27, 29, 34, 34, 35, 38, 40, 43, 45, 48, 51, 53, 56, 59, 62, 65, 68],
+    // H
+    [0, 1, 1, 2, 4, 4, 4, 5, 6, 8, 8, 11, 11, 16, 16, 18, 16, 19, 21, 25, 25, 25, 34, 30, 32, 35, 37, 40, 42, 45, 48, 51, 54, 57, 60, 63, 66, 70, 74, 77, 81],
 ];
 
-pub const MAX_BYTES: usize = 230;
+/// Maximum byte-mode payload (no ECI) for version 40 / ECC L.
+pub const MAX_BYTES: usize = 2953;
 
 fn gf_mul(x: u8, y: u8) -> u8 {
     let mut z: u8 = 0;
@@ -115,9 +162,8 @@ fn mask_condition(mask: u8, x: usize, y: usize) -> bool {
     }
 }
 
-fn format_bits(mask: u8) -> u16 {
-    // Error-correction level L has format indicator 01.
-    let data: u16 = (0b01 << 3) | (mask as u16 & 0b111);
+fn format_bits(ecc: QrEcc, mask: u8) -> u16 {
+    let data: u16 = (ecc.format_indicator() << 3) | (mask as u16 & 0b111);
     let mut rem = data;
     for _ in 0..10 {
         rem = (rem << 1) ^ ((rem >> 9) * 0x537);
@@ -133,8 +179,8 @@ fn version_bits(version: u8) -> u32 {
     ((version as u32) << 12) | rem
 }
 
-fn write_format(modules: &mut [bool], size: usize, mask: u8) {
-    let bits = format_bits(mask);
+fn write_format(modules: &mut [bool], size: usize, ecc: QrEcc, mask: u8) {
+    let bits = format_bits(ecc, mask);
     let bit = |i: usize| ((bits >> i) & 1) != 0;
     for i in 0..6 {
         modules[i * size + 8] = bit(i);
@@ -145,7 +191,6 @@ fn write_format(modules: &mut [bool], size: usize, mask: u8) {
     for i in 9..15 {
         modules[8 * size + (14 - i)] = bit(i);
     }
-    // Second copy.
     for i in 0..8 {
         modules[8 * size + (size - 1 - i)] = bit(i);
     }
@@ -168,8 +213,6 @@ fn write_version(modules: &mut [bool], size: usize, version: u8) {
 fn penalty_score(modules: &[bool], size: usize) -> u32 {
     let mut score: u32 = 0;
     let get = |x: usize, y: usize| modules[y * size + x];
-
-    // Rule 1: runs of five or more same-colour modules in rows and columns.
     for y in 0..size {
         let mut run_color = get(0, y);
         let mut run_len: u32 = 1;
@@ -206,8 +249,6 @@ fn penalty_score(modules: &[bool], size: usize) -> u32 {
             }
         }
     }
-
-    // Rule 2: 2x2 blocks of same colour.
     for y in 0..size.saturating_sub(1) {
         for x in 0..size.saturating_sub(1) {
             let c = get(x, y);
@@ -216,9 +257,6 @@ fn penalty_score(modules: &[bool], size: usize) -> u32 {
             }
         }
     }
-
-    // Rule 3: finder-like 1:1:3:1:1 patterns with a four-module light area
-    // before or after them (the symbol edge counts as light area).
     fn scan_n3(seq: &[bool], score: &mut u32) {
         const PATTERN: [bool; 7] = [true, false, true, true, true, false, true];
         let n = seq.len();
@@ -252,8 +290,6 @@ fn penalty_score(modules: &[bool], size: usize) -> u32 {
         }
         scan_n3(&line, &mut score);
     }
-
-    // Rule 4: balance of dark and light modules (deviation from 50% in 5% steps).
     let dark = modules.iter().filter(|m| **m).count() as f64;
     let total = (size * size) as f64;
     let percent = dark / total;
@@ -261,31 +297,139 @@ fn penalty_score(modules: &[bool], size: usize) -> u32 {
     score
 }
 
-fn build_qr(text: &str, forced_mask: Option<u8>) -> Result<QrCode, String> {
+/// Total codewords (data + ECC) and remainder bits for a version.
+fn raw_data_modules(version: u8) -> usize {
+    let ver = version as usize;
+    let mut result = (16 * ver + 128) * ver + 64;
+    if ver >= 2 {
+        let numalign = ver / 7 + 2;
+        result -= (25 * numalign - 10) * numalign - 55;
+        if ver >= 7 {
+            result -= 36;
+        }
+    }
+    result
+}
+
+fn total_codewords(version: u8) -> usize {
+    raw_data_modules(version) / 8
+}
+
+fn ecc_per_block(ecc: QrEcc, version: u8) -> usize {
+    ECC_CODEWORDS_PER_BLOCK[ecc.index()][version as usize] as usize
+}
+
+fn num_blocks(ecc: QrEcc, version: u8) -> usize {
+    NUM_ERROR_CORRECTION_BLOCKS[ecc.index()][version as usize] as usize
+}
+
+fn data_codewords(ecc: QrEcc, version: u8) -> usize {
+    total_codewords(version) - ecc_per_block(ecc, version) * num_blocks(ecc, version)
+}
+
+/// Alignment pattern centre coordinates for a version (empty for v1).
+fn alignment_positions(version: u8) -> Vec<usize> {
+    if version == 1 {
+        return Vec::new();
+    }
+    let size = version as usize * 4 + 17;
+    let numalign = version as usize / 7 + 2;
+    let step = if version == 32 {
+        26
+    } else {
+        ((version as usize * 4 + numalign * 2 + 1) / (numalign * 2 - 2)) * 2
+    };
+    let mut result = Vec::with_capacity(numalign);
+    let mut pos = size - 7;
+    for _ in 0..numalign - 1 {
+        result.push(pos);
+        pos = pos.saturating_sub(step);
+    }
+    result.push(6);
+    result.reverse();
+    result
+}
+
+/// Maximum byte-mode payload length (bytes) for an ECC level / version.
+pub fn max_payload_bytes(ecc: QrEcc, version: u8) -> usize {
+    if !(1..=40).contains(&version) {
+        return 0;
+    }
+    let data_bits = data_codewords(ecc, version) * 8;
+    let count_bits = if version <= 9 { 8 } else { 16 };
+    let overhead = 4 + count_bits;
+    if data_bits < overhead {
+        0
+    } else {
+        (data_bits - overhead) / 8
+    }
+}
+
+/// Decode payload bytes from the ECI (UTF-8) rule: ASCII payloads stay plain
+/// (compatibility with earlier releases), non-ASCII payloads use UTF-8 ECI 26.
+pub fn auto_eci(text: &str) -> bool {
+    !text.is_ascii()
+}
+
+fn build_qr(
+    text: &str,
+    ecc: QrEcc,
+    forced_mask: Option<u8>,
+    forced_version: Option<u8>,
+    include_eci: bool,
+) -> Result<QrCode, String> {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
         return Err("QR text must not be empty".into());
     }
-    if bytes.len() > MAX_BYTES {
-        return Err(format!("QR text is too long ({} bytes; max {MAX_BYTES})", bytes.len()));
-    }
-    // Pick the smallest version whose data capacity fits.
-    let mut chosen: Option<(u8, usize, usize, usize, usize)> = None;
-    for (idx, &(size, data_cw, ecc_per_block, blocks)) in VERSIONS.iter().enumerate() {
-        let version = (idx + 1) as u8;
-        let needed_bits = 4 + 8 + bytes.len() * 8;
-        if needed_bits <= data_cw * 8 {
-            chosen = Some((version, size, data_cw, ecc_per_block, blocks));
-            break;
+    let eci_header_bits = if include_eci { 4 + 8 } else { 0 };
+    let version = match forced_version {
+        Some(v) if (1..=40).contains(&v) => {
+            let needed_bits = eci_header_bits + 4 + (if v <= 9 { 8 } else { 16 }) + bytes.len() * 8;
+            if needed_bits > data_codewords(ecc, v) * 8 {
+                return Err(format!(
+                    "QR text ({} bytes) does not fit version {v} at ECC {}",
+                    bytes.len(),
+                    ecc.as_str()
+                ));
+            }
+            v
         }
-    }
-    let (version, size, data_cw, ecc_per_block, blocks) =
-        chosen.ok_or_else(|| format!("QR text is too long ({} bytes; max {MAX_BYTES})", bytes.len()))?;
+        Some(v) => return Err(format!("QR version must be 1..=40 (got {v})")),
+        None => {
+            let mut chosen = None;
+            for v in 1..=40u8 {
+                let count_bits = if v <= 9 { 8 } else { 16 };
+                let needed_bits = eci_header_bits + 4 + count_bits + bytes.len() * 8;
+                if needed_bits <= data_codewords(ecc, v) * 8 {
+                    chosen = Some(v);
+                    break;
+                }
+            }
+            chosen.ok_or_else(|| {
+                format!(
+                    "QR text is too long ({} bytes; max {} for ECC {})",
+                    bytes.len(),
+                    max_payload_bytes(ecc, 40),
+                    ecc.as_str()
+                )
+            })?
+        }
+    };
+    let size = version as usize * 4 + 17;
+    let data_cw = data_codewords(ecc, version);
+    let blocks = num_blocks(ecc, version);
+    let ecc_len = ecc_per_block(ecc, version);
+    let total_cw = total_codewords(version);
 
     // --- Data bit stream ---
     let mut bits: Vec<bool> = Vec::new();
+    if include_eci {
+        push_bits(&mut bits, 0b0111, 4); // ECI mode indicator
+        push_bits(&mut bits, 26, 8); // ECI assignment 26 = UTF-8
+    }
     push_bits(&mut bits, 0b0100, 4); // byte mode
-    push_bits(&mut bits, bytes.len() as u32, 8); // versions 1..=9 use an 8-bit count
+    push_bits(&mut bits, bytes.len() as u32, if version <= 9 { 8 } else { 16 });
     for &b in bytes {
         push_bits(&mut bits, b as u32, 8);
     }
@@ -313,27 +457,37 @@ fn build_qr(text: &str, forced_mask: Option<u8>) -> Result<QrCode, String> {
         pad_idx += 1;
     }
 
-    // --- Split into blocks, compute EC, interleave ---
-    let block_len = data_cw / blocks;
+    // --- Split into short/long blocks, compute ECC, interleave ---
+    let block_len = total_cw / blocks; // total codewords per block (floor)
+    let num_short = blocks - (total_cw % blocks);
+    let short_data_len = block_len - ecc_len;
+    let long_data_len = short_data_len + 1;
     let mut data_blocks: Vec<Vec<u8>> = Vec::with_capacity(blocks);
+    let mut offset = 0usize;
     for b in 0..blocks {
-        data_blocks.push(data_bytes[b * block_len..(b + 1) * block_len].to_vec());
+        let len = if b < num_short { short_data_len } else { long_data_len };
+        data_blocks.push(data_bytes[offset..offset + len].to_vec());
+        offset += len;
     }
-    let mut ecc_blocks: Vec<Vec<u8>> = Vec::with_capacity(blocks);
-    for block in &data_blocks {
-        ecc_blocks.push(reed_solomon_remainder(block, ecc_per_block));
-    }
-    let mut codewords: Vec<u8> = Vec::with_capacity(data_cw + ecc_per_block * blocks);
-    for i in 0..block_len {
-        for b in 0..blocks {
-            codewords.push(data_blocks[b][i]);
+    let ecc_blocks: Vec<Vec<u8>> = data_blocks
+        .iter()
+        .map(|block| reed_solomon_remainder(block, ecc_len))
+        .collect();
+    let mut codewords: Vec<u8> = Vec::with_capacity(data_cw + ecc_len * blocks);
+    let max_data_len = long_data_len;
+    for i in 0..max_data_len {
+        for block in &data_blocks {
+            if i < block.len() {
+                codewords.push(block[i]);
+            }
         }
     }
-    for i in 0..ecc_per_block {
-        for b in 0..blocks {
-            codewords.push(ecc_blocks[b][i]);
+    for i in 0..ecc_len {
+        for block in &ecc_blocks {
+            codewords.push(block[i]);
         }
     }
+    debug_assert_eq!(codewords.len(), total_cw);
 
     // --- Function patterns ---
     let mut modules = vec![false; size * size];
@@ -344,8 +498,6 @@ fn build_qr(text: &str, forced_mask: Option<u8>) -> Result<QrCode, String> {
             function[y * size + x] = true;
         }
     };
-
-    // Finder patterns + separators (9x9 area around each centre, clipped).
     for &(cy, cx) in &[(3usize, 3usize), (3, size - 4), (size - 4, 3)] {
         for dy in -4i32..=4 {
             for dx in -4i32..=4 {
@@ -360,8 +512,6 @@ fn build_qr(text: &str, forced_mask: Option<u8>) -> Result<QrCode, String> {
             }
         }
     }
-
-    // Timing patterns.
     for i in 0..size {
         if !function[6 * size + i] {
             let dark = i % 2 == 0;
@@ -372,9 +522,7 @@ fn build_qr(text: &str, forced_mask: Option<u8>) -> Result<QrCode, String> {
             set_fn(&mut modules, &mut function, 6, i, dark);
         }
     }
-
-    // Alignment patterns.
-    let align = ALIGN[(version - 1) as usize];
+    let align = alignment_positions(version);
     for (i, &cy) in align.iter().enumerate() {
         for (j, &cx) in align.iter().enumerate() {
             if (i == 0 && j == 0) || (i == 0 && j == align.len() - 1) || (i == align.len() - 1 && j == 0) {
@@ -390,8 +538,6 @@ fn build_qr(text: &str, forced_mask: Option<u8>) -> Result<QrCode, String> {
             }
         }
     }
-
-    // Reserve format information cells (values written per mask).
     let reserve = |function: &mut Vec<bool>, x: usize, y: usize| {
         if x < size && y < size {
             function[y * size + x] = true;
@@ -412,7 +558,6 @@ fn build_qr(text: &str, forced_mask: Option<u8>) -> Result<QrCode, String> {
     for i in 8..15 {
         reserve(&mut function, 8, size - 15 + i);
     }
-    // Version information areas for versions >= 7.
     if version >= 7 {
         for i in 0..18 {
             let a = size - 11 + i % 3;
@@ -421,10 +566,9 @@ fn build_qr(text: &str, forced_mask: Option<u8>) -> Result<QrCode, String> {
             reserve(&mut function, b, a);
         }
     }
-    // Dark module.
     set_fn(&mut modules, &mut function, 8, size - 8, true);
 
-    // --- Data module placement (zig-zag, two columns at a time, skipping column 6) ---
+    // --- Data module placement ---
     let mut bit_index: usize = 0;
     let total_bits = codewords.len() * 8;
     let mut right = size as i32 - 1;
@@ -451,7 +595,7 @@ fn build_qr(text: &str, forced_mask: Option<u8>) -> Result<QrCode, String> {
         right -= 2;
     }
 
-    // --- Choose mask (forced or lowest penalty) ---
+    // --- Choose mask (forced or lowest penalty); format/version written after scoring ---
     let masks: Vec<u8> = match forced_mask {
         Some(m) if m < 8 => vec![m],
         Some(_) => return Err("mask must be 0..=7".into()),
@@ -468,29 +612,47 @@ fn build_qr(text: &str, forced_mask: Option<u8>) -> Result<QrCode, String> {
                 }
             }
         }
-        // ISO/IEC 18004 7.8.3: evaluate the masked encoding region before the
-        // format/version information modules are added.
         let score = penalty_score(&candidate, size);
         if best.as_ref().map_or(true, |(best_score, _, _)| score < *best_score) {
             best = Some((score, mask, candidate));
         }
     }
     let (_, mask, mut final_modules) = best.expect("at least one mask candidate");
-    write_format(&mut final_modules, size, mask);
+    write_format(&mut final_modules, size, ecc, mask);
     if version >= 7 {
         write_version(&mut final_modules, size, version);
     }
-    Ok(QrCode { version, mask, size, modules: final_modules })
+    Ok(QrCode { version, ecc, mask, size, modules: final_modules, eci: include_eci })
 }
 
-/// Encode `text` as a QR Code using the lowest-penalty mask.
+/// Encode `text` as a QR Code with ECC level L and the lowest-penalty mask.
+/// ASCII payloads stay plain byte mode; non-ASCII payloads carry UTF-8 ECI 26.
 pub fn encode_qr(text: &str) -> Result<QrCode, String> {
-    build_qr(text, None)
+    build_qr(text, QrEcc::L, None, None, auto_eci(text))
 }
 
-/// Encode `text` with a fixed mask pattern `0..=7` (used by tests and tooling).
+/// Encode with explicit ECC level, optional forced mask and optional forced
+/// version; `eci`: `None` = automatic (non-ASCII UTF-8), `Some(true)` = always
+/// include UTF-8 ECI 26, `Some(false)` = never include ECI.
+pub fn encode_qr_options(
+    text: &str,
+    ecc: QrEcc,
+    mask: Option<u8>,
+    version: Option<u8>,
+    eci: Option<bool>,
+) -> Result<QrCode, String> {
+    let include_eci = eci.unwrap_or_else(|| auto_eci(text));
+    build_qr(text, ecc, mask, version, include_eci)
+}
+
+/// Encode `text` with a fixed mask pattern `0..=7` at ECC level L.
 pub fn encode_qr_with_mask(text: &str, mask: u8) -> Result<QrCode, String> {
-    build_qr(text, Some(mask))
+    encode_qr_options(text, QrEcc::L, Some(mask), None, None)
+}
+
+/// Encode `text` at a specific ECC level (ASCII compatibility: no ECI unless needed).
+pub fn encode_qr_ecc(text: &str, ecc: QrEcc) -> Result<QrCode, String> {
+    encode_qr_options(text, ecc, None, None, None)
 }
 
 #[cfg(test)]
@@ -499,132 +661,453 @@ mod tests {
 
     #[test]
     fn format_info_matches_bch_and_known_values() {
-        // BCH(15,5) generator 0x537, XOR mask 0x5412. For EC level L (01):
-        // mask 0 -> 0x77C4, mask 7 -> 0x6976 (well-known format strings).
-        assert_eq!(format_bits(0), 0x77C4);
-        assert_eq!(format_bits(7), 0x6976);
-        for mask in 0..8 {
-            let bits = format_bits(mask);
-            // Recover the 5 data bits by removing the XOR mask and verify the BCH remainder.
-            let unmasked = bits ^ 0x5412;
-            let data = (unmasked >> 10) & 0x1F;
-            let mut rem = data;
-            for _ in 0..10 {
-                rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+        assert_eq!(format_bits(QrEcc::L, 0), 0x77C4);
+        assert_eq!(format_bits(QrEcc::L, 7), 0x6976);
+        // ECC level bits after removing the 0x5412 format XOR mask: M=00, Q=11, H=10.
+        let header = |ecc: QrEcc| ((format_bits(ecc, 0) ^ 0x5412) >> 10) >> 3;
+        assert_eq!(header(QrEcc::M), 0b00);
+        assert_eq!(header(QrEcc::Q), 0b11);
+        assert_eq!(header(QrEcc::H), 0b10);
+        assert_eq!(header(QrEcc::L), 0b01);
+        for ecc in [QrEcc::L, QrEcc::M, QrEcc::Q, QrEcc::H] {
+            for mask in 0..8u8 {
+                let bits = format_bits(ecc, mask);
+                let unmasked = bits ^ 0x5412;
+                let data = (unmasked >> 10) & 0x1F;
+                let mut rem = data;
+                for _ in 0..10 {
+                    rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+                }
+                assert_eq!((data << 10) | rem, unmasked);
+                assert_eq!(data >> 3, ecc.format_indicator());
+                assert_eq!((data & 0x7) as u8, mask);
             }
-            assert_eq!((data << 10) | rem, unmasked, "mask {mask}");
-            assert_eq!(data & 0x18, 0b01 << 3, "ECC level L indicator");
-            assert_eq!((data & 0x7) as u8, mask);
         }
     }
 
     #[test]
     fn gf256_and_reed_solomon_vectors() {
-        // GF(256) arithmetic with polynomial 0x11D.
         assert_eq!(gf_mul(0x57, 0x83), 0x31); // GF(256) with QR polynomial 0x11D
         assert_eq!(gf_mul(2, 0x80), 0x1D);
         assert_eq!(gf_mul(0, 123), 0);
         assert_eq!(gf_mul(1, 123), 123);
-        // 7 EC codewords for version 1-L "HELLO WORLD" byte-mode-ish data are
-        // deterministic; check RS remainder self-consistency: appending the
-        // remainder to the message yields zero remainder of the same degree.
         let data = b"OPENSIGHT";
         let rem = reed_solomon_remainder(data, 10);
         assert_eq!(rem.len(), 10);
         assert!(rem.iter().any(|b| *b != 0));
         let mut extended = data.to_vec();
         extended.extend_from_slice(&rem);
-        let check = reed_solomon_remainder(&extended, 10);
-        assert!(check.iter().all(|b| *b == 0), "RS codeword must be a multiple of the generator");
+        assert!(reed_solomon_remainder(&extended, 10).iter().all(|b| *b == 0));
     }
 
     #[test]
-    fn versions_capacities_and_structure() {
-        let cases = [
-            ("A", 1u8, 21usize),
-            ("OPENSIGHT 00:00:00", 2, 25),
-            (&"x".repeat(40)[..], 3, 29),
-            (&"y".repeat(60)[..], 4, 33),
-            (&"z".repeat(90)[..], 5, 37),
-            (&"q".repeat(120)[..], 6, 41),
-            (&"w".repeat(150)[..], 7, 45),
-            (&"e".repeat(180)[..], 8, 49),
-            (&"r".repeat(220)[..], 9, 53),
-        ];
-        for (text, version, size) in cases {
-            let qr = encode_qr(text).unwrap_or_else(|e| panic!("encode failed: {e}"));
-            assert_eq!(qr.version, version, "version for len {}", text.len());
-            assert_eq!(qr.size, size);
-            assert_eq!(qr.modules.len(), size * size);
-            assert!(qr.mask < 8);
-            // Finder patterns: 7x7 dark border with 3x3 dark core at three corners.
-            for &(ox, oy) in &[(0usize, 0usize), (size - 7, 0), (0, size - 7)] {
-                for dy in 0..7 {
-                    for dx in 0..7 {
-                        let on_border = dx == 0 || dy == 0 || dx == 6 || dy == 6;
-                        let in_core = (2..=4).contains(&dx) && (2..=4).contains(&dy);
-                        let expected = on_border || in_core;
-                        assert_eq!(qr.is_dark(ox + dx, oy + dy), expected, "finder at ({ox},{oy}) cell ({dx},{dy})");
+    fn version_tables_match_standard_sizes_and_capacities() {
+        assert_eq!(raw_data_modules(1), 208);
+        assert_eq!(total_codewords(1), 26);
+        assert_eq!(total_codewords(40), 3706);
+        assert_eq!(data_codewords(QrEcc::L, 1), 19);
+        assert_eq!(data_codewords(QrEcc::L, 9), 232);
+        assert_eq!(data_codewords(QrEcc::L, 10), 274);
+        assert_eq!(data_codewords(QrEcc::L, 40), 2956);
+        assert_eq!(data_codewords(QrEcc::M, 40), 2334);
+        assert_eq!(data_codewords(QrEcc::Q, 40), 1666);
+        assert_eq!(data_codewords(QrEcc::H, 40), 1276);
+        assert_eq!(max_payload_bytes(QrEcc::L, 1), 17);
+        assert_eq!(max_payload_bytes(QrEcc::L, 2), 32);
+        assert_eq!(max_payload_bytes(QrEcc::L, 9), 230);
+        assert_eq!(max_payload_bytes(QrEcc::L, 10), 271);
+        assert_eq!(max_payload_bytes(QrEcc::L, 40), 2953);
+        assert_eq!(max_payload_bytes(QrEcc::M, 40), 2331);
+        assert_eq!(max_payload_bytes(QrEcc::Q, 40), 1663);
+        assert_eq!(max_payload_bytes(QrEcc::H, 40), 1273);
+        // Alignment centres from the standard table.
+        assert_eq!(alignment_positions(1), Vec::<usize>::new());
+        assert_eq!(alignment_positions(2), vec![6, 18]);
+        assert_eq!(alignment_positions(7), vec![6, 22, 38]);
+        assert_eq!(alignment_positions(32), vec![6, 34, 60, 86, 112, 138]);
+        assert_eq!(alignment_positions(40), vec![6, 30, 58, 86, 114, 142, 170]);
+        // Multi-group block structure: version 5-Q has 2 short + 2 long blocks.
+        assert_eq!(total_codewords(5), 134);
+        assert_eq!(num_blocks(QrEcc::Q, 5), 4);
+        assert_eq!(ecc_per_block(QrEcc::Q, 5), 18);
+        assert_eq!(data_codewords(QrEcc::Q, 5), 62);
+    }
+
+    #[test]
+    fn versions_spans_all_40_with_structure() {
+        // Forced versions 1..=40 at every ECC level: valid matrix geometry,
+        // finder patterns, timing, dark module, format and version info.
+        for ecc in [QrEcc::L, QrEcc::M, QrEcc::Q, QrEcc::H] {
+            for version in 1..=40u8 {
+                let text = format!("v{version}-{}", ecc.as_str());
+                let qr = encode_qr_options(&text, ecc, Some(0), Some(version), Some(false))
+                    .unwrap_or_else(|e| panic!("v{version} {}: {e}", ecc.as_str()));
+                let size = version as usize * 4 + 17;
+                assert_eq!(qr.size, size);
+                assert_eq!((qr.version, qr.ecc, qr.mask), (version, ecc, 0));
+                assert_eq!(qr.modules.len(), size * size);
+                for &(ox, oy) in &[(0usize, 0usize), (size - 7, 0), (0, size - 7)] {
+                    for dy in 0..7 {
+                        for dx in 0..7 {
+                            let border = dx == 0 || dy == 0 || dx == 6 || dy == 6;
+                            let core = (2..=4).contains(&dx) && (2..=4).contains(&dy);
+                            assert_eq!(qr.is_dark(ox + dx, oy + dy), border || core, "v{version} finder");
+                        }
+                    }
+                }
+                for i in 8..size - 8 {
+                    assert_eq!(qr.is_dark(i, 6), i % 2 == 0, "v{version} timing row");
+                    assert_eq!(qr.is_dark(6, i), i % 2 == 0, "v{version} timing col");
+                }
+                assert!(qr.is_dark(8, size - 8), "v{version} dark module");
+                if version >= 7 {
+                    let bits = version_bits(version);
+                    for i in 0..18 {
+                        let dark = ((bits >> i) & 1) != 0;
+                        let a = size - 11 + i % 3;
+                        let b = i / 3;
+                        assert_eq!(qr.is_dark(a, b), dark, "v{version} version info");
+                        assert_eq!(qr.is_dark(b, a), dark, "v{version} version info mirrored");
+                    }
+                }
+                // Alignment pattern at each non-finder centre.
+                let align = alignment_positions(version);
+                for (i, &cy) in align.iter().enumerate() {
+                    for (j, &cx) in align.iter().enumerate() {
+                        if (i == 0 && j == 0) || (i == 0 && j == align.len() - 1) || (i == align.len() - 1 && j == 0) {
+                            continue;
+                        }
+                        for dy in -2i32..=2 {
+                            for dx in -2i32..=2 {
+                                let expected = dx.abs().max(dy.abs()) != 1;
+                                assert_eq!(qr.is_dark((cx as i32 + dx) as usize, (cy as i32 + dy) as usize), expected);
+                            }
+                        }
                     }
                 }
             }
-            // Separators are light.
-            for i in 0..8 {
-                assert!(!qr.is_dark(7, i), "separator column light");
-                assert!(!qr.is_dark(i, 7), "separator row light");
-                assert!(!qr.is_dark(size - 8, i));
-                assert!(!qr.is_dark(i, size - 8));
-            }
-            // Timing patterns alternate on row 6 / column 6 between finders.
-            for i in 8..size - 8 {
-                assert_eq!(qr.is_dark(i, 6), i % 2 == 0, "timing row at {i}");
-                assert_eq!(qr.is_dark(6, i), i % 2 == 0, "timing column at {i}");
-            }
-            // Dark module.
-            assert!(qr.is_dark(8, size - 8));
-            // Format bits encoded around the top-left finder match the chosen mask.
-            let bits = format_bits(qr.mask);
-            for i in 0..6 {
-                assert_eq!(qr.is_dark(8, i), ((bits >> i) & 1) != 0, "format bit {i}");
-            }
-            assert_eq!(qr.is_dark(8, 7), ((bits >> 6) & 1) != 0);
-            assert_eq!(qr.is_dark(8, 8), ((bits >> 7) & 1) != 0);
-            assert_eq!(qr.is_dark(7, 8), ((bits >> 8) & 1) != 0);
-            for i in 9..15 {
-                assert_eq!(qr.is_dark(14 - i, 8), ((bits >> i) & 1) != 0, "format bit {i}");
-            }
-            // Second copy of the format bits.
-            for i in 0..8 {
-                assert_eq!(qr.is_dark(size - 1 - i, 8), ((bits >> i) & 1) != 0);
-            }
-            for i in 8..15 {
-                assert_eq!(qr.is_dark(8, size - 15 + i), ((bits >> i) & 1) != 0);
-            }
         }
     }
 
     #[test]
-    fn alignment_patterns_and_version_info() {
-        // Version 2 has one alignment pattern centred at (18, 18): dark centre,
-        // light ring at distance 1, dark outer ring at distance 2.
-        let qr2 = encode_qr("HELLO OPENSIGHT 123456").unwrap();
-        assert_eq!(qr2.version, 2);
-        for dy in -2i32..=2 {
-            for dx in -2i32..=2 {
-                let expected = dx.abs().max(dy.abs()) != 1;
-                assert_eq!(qr2.is_dark((18 + dx) as usize, (18 + dy) as usize), expected);
+    fn payload_length_selects_expected_versions_and_rejects_overflow() {
+        // ECC L capacity boundaries.
+        for (len, version) in [
+            (1usize, 1u8), (17, 1), (18, 2), (32, 2), (53, 3), (78, 4), (106, 5),
+            (134, 6), (154, 7), (192, 8), (230, 9), (271, 10), (2953, 40),
+        ] {
+            let text = "a".repeat(len);
+            let qr = encode_qr(&text).unwrap_or_else(|e| panic!("len {len}: {e}"));
+            assert_eq!(qr.version, version, "ECC L payload length {len}");
+            assert_eq!(qr.eci, false, "ASCII payload must not carry ECI");
+        }
+        // At tighter ECC levels the same payload needs a larger version.
+        let text = "a".repeat(230);
+        let versions: Vec<u8> = [QrEcc::L, QrEcc::M, QrEcc::Q, QrEcc::H]
+            .iter()
+            .map(|ecc| encode_qr_ecc(&text, *ecc).unwrap().version)
+            .collect();
+        assert_eq!(versions[0], 9);
+        assert!(versions[1] > 9 && versions[2] > versions[1] && versions[3] > versions[2], "{versions:?}");
+        // Overflow at every ECC level.
+        for ecc in [QrEcc::L, QrEcc::M, QrEcc::Q, QrEcc::H] {
+            let max = max_payload_bytes(ecc, 40);
+            assert!(encode_qr_ecc(&"a".repeat(max), ecc).is_ok());
+            let err = encode_qr_ecc(&"a".repeat(max + 1), ecc).unwrap_err();
+            assert!(err.contains("too long"), "{err}");
+        }
+        assert!(encode_qr("").is_err());
+        assert!(encode_qr_options("X", QrEcc::L, Some(8), None, None).is_err());
+        assert!(encode_qr_options("X", QrEcc::L, None, Some(41), None).is_err());
+        assert!(encode_qr_options(&"a".repeat(60), QrEcc::L, None, Some(1), None).is_err());
+        // Version 10+ uses a 16-bit character count indicator: 272 bytes needs v11 at L.
+        assert_eq!(encode_qr(&"b".repeat(272)).unwrap().version, 11);
+    }
+
+    #[test]
+    fn utf8_eci_mode_roundtrips_and_marks_header() {
+        let text = "OpénSight 世界";
+        let qr = encode_qr(text).unwrap();
+        assert!(qr.eci, "non-ASCII text uses UTF-8 ECI 26");
+        assert_eq!(decode_payload(&qr).unwrap().0, text.as_bytes());
+        // Explicit ECI even for ASCII, and explicit suppression.
+        let forced = encode_qr_options("ASCII", QrEcc::M, Some(1), None, Some(true)).unwrap();
+        assert!(forced.eci);
+        assert_eq!(decode_payload(&forced).unwrap().0, b"ASCII");
+        let plain = encode_qr_options("ASCII", QrEcc::M, Some(1), None, Some(false)).unwrap();
+        assert!(!plain.eci);
+        assert_eq!(decode_payload(&plain).unwrap().0, b"ASCII");
+        // Non-ASCII without ECI still encodes the same UTF-8 bytes.
+        let no_eci = encode_qr_options(text, QrEcc::Q, Some(3), None, Some(false)).unwrap();
+        assert!(!no_eci.eci);
+        assert_eq!(decode_payload(&no_eci).unwrap().0, text.as_bytes());
+    }
+
+    /// Test-side QR decoder: reads format info, unmasks, traverses data modules,
+    /// deinterleaves blocks, verifies Reed–Solomon syndromes, and parses the
+    /// byte-mode / ECI payload.
+    fn decode_payload(qr: &QrCode) -> Result<(Vec<u8>, Option<u8>), String> {
+        let size = qr.size;
+        let version = qr.version;
+        let ecc = qr.ecc;
+        // Read format bits from the first copy.
+        let mut fmt: u16 = 0;
+        let coords: [(usize, usize); 15] = [
+            (8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 7), (8, 8), (7, 8),
+            (5, 8), (4, 8), (3, 8), (2, 8), (1, 8), (0, 8),
+        ];
+        for (i, (x, y)) in coords.iter().enumerate() {
+            if qr.is_dark(*x, *y) {
+                fmt |= 1 << i;
             }
         }
-        // Version 7 carries 18-bit version information in both 6x3 blocks.
-        let qr7 = encode_qr(&"v".repeat(150)).unwrap();
-        assert_eq!(qr7.version, 7);
-        let bits = version_bits(7);
-        for i in 0..18 {
-            let dark = ((bits >> i) & 1) != 0;
-            let a = qr7.size - 11 + i % 3;
-            let b = i / 3;
-            assert_eq!(qr7.is_dark(a, b), dark, "version info a-block {i}");
-            assert_eq!(qr7.is_dark(b, a), dark, "version info b-block {i}");
+        let unmasked = fmt ^ 0x5412;
+        let data5 = (unmasked >> 10) & 0x1F;
+        let mask = (data5 & 0x7) as u8;
+        let ecc_bits = data5 >> 3;
+        let expect_ecc = match ecc {
+            QrEcc::L => 0b01,
+            QrEcc::M => 0b00,
+            QrEcc::Q => 0b11,
+            QrEcc::H => 0b10,
+        };
+        if ecc_bits != expect_ecc {
+            return Err(format!("format ECC bits {ecc_bits:#b} != {expect_ecc:#b}"));
+        }
+        // Build a function-module map using the standard rules.
+        let mut function = vec![false; size * size];
+        let mut mark = |x: usize, y: usize| {
+            if x < size && y < size {
+                function[y * size + x] = true;
+            }
+        };
+        for &(ox, oy) in &[(0usize, 0usize), (size - 8, 0), (0, size - 8)] {
+            for dy in 0..8 {
+                for dx in 0..8 {
+                    mark(ox + dx, oy + dy);
+                }
+            }
+        }
+        for i in 0..size {
+            mark(i, 6);
+            mark(6, i);
+        }
+        let align = alignment_positions(version);
+        for (i, &cy) in align.iter().enumerate() {
+            for (j, &cx) in align.iter().enumerate() {
+                if (i == 0 && j == 0) || (i == 0 && j == align.len() - 1) || (i == align.len() - 1 && j == 0) {
+                    continue;
+                }
+                for dy in -2i32..=2 {
+                    for dx in -2i32..=2 {
+                        mark((cx as i32 + dx) as usize, (cy as i32 + dy) as usize);
+                    }
+                }
+            }
+        }
+        // Format information + dark module.
+        for i in 0..9 {
+            mark(8, i);
+            mark(i, 8);
+        }
+        for i in 0..8 {
+            mark(size - 1 - i, 8);
+            mark(8, size - 1 - i);
+        }
+        if version >= 7 {
+            for i in 0..18 {
+                let a = size - 11 + i % 3;
+                let b = i / 3;
+                mark(a, b);
+                mark(b, a);
+            }
+        }
+        // Extract masked data bits in zig-zag order.
+        let mut raw_bits: Vec<bool> = Vec::new();
+        let mut right = size as i32 - 1;
+        while right >= 1 {
+            if right == 6 {
+                right = 5;
+            }
+            for vert in 0..size {
+                for j in 0..2 {
+                    let x = (right - j) as usize;
+                    let upward = ((right + 1) & 2) == 0;
+                    let y = if upward { size - 1 - vert } else { vert };
+                    if !function[y * size + x] {
+                        let mut bit = qr.is_dark(x, y);
+                        if mask_condition(mask, x, y) {
+                            bit = !bit;
+                        }
+                        raw_bits.push(bit);
+                    }
+                }
+            }
+            right -= 2;
+        }
+        let total_cw = total_codewords(version);
+        let mut codewords = Vec::with_capacity(total_cw);
+        for i in 0..total_cw {
+            let mut byte = 0u8;
+            for b in 0..8 {
+                if raw_bits.get(i * 8 + b).copied().unwrap_or(false) {
+                    byte |= 1 << (7 - b);
+                }
+            }
+            codewords.push(byte);
+        }
+        let blocks = num_blocks(ecc, version);
+        let ecc_len = ecc_per_block(ecc, version);
+        let block_len = total_cw / blocks;
+        let num_short = blocks - (total_cw % blocks);
+        let short_data = block_len - ecc_len;
+        let long_data = short_data + 1;
+        let mut data_blocks: Vec<Vec<u8>> = vec![Vec::new(); blocks];
+        let mut idx = 0usize;
+        for i in 0..long_data {
+            for (b, block) in data_blocks.iter_mut().enumerate() {
+                let len = if b < num_short { short_data } else { long_data };
+                if i < len {
+                    block.push(codewords[idx]);
+                    idx += 1;
+                }
+            }
+        }
+        let mut ecc_blocks: Vec<Vec<u8>> = vec![Vec::new(); blocks];
+        for _ in 0..ecc_len {
+            for block in ecc_blocks.iter_mut() {
+                block.push(codewords[idx]);
+                idx += 1;
+            }
+        }
+        // Verify RS syndromes (the appended remainder must yield zero remainder).
+        for (b, block) in data_blocks.iter().enumerate() {
+            let mut full = block.clone();
+            full.extend_from_slice(&ecc_blocks[b]);
+            let check = reed_solomon_remainder(&full, ecc_len);
+            if check.iter().any(|x| *x != 0) {
+                return Err(format!("RS check failed for block {b}"));
+            }
+        }
+        let mut data: Vec<u8> = data_blocks.into_iter().flatten().collect();
+        // Bit reader.
+        let mut pos_bits: usize = 0;
+        let read = |n: usize, data: &[u8], pos: &mut usize| -> Result<u32, String> {
+            let mut v = 0u32;
+            for _ in 0..n {
+                let byte_idx = *pos / 8;
+                if byte_idx >= data.len() {
+                    return Err("truncated bitstream".into());
+                }
+                let bit = (data[byte_idx] >> (7 - (*pos % 8))) & 1;
+                v = (v << 1) | bit as u32;
+                *pos += 1;
+            }
+            Ok(v)
+        };
+        let mut eci = None;
+        let mut mode = read(4, &data, &mut pos_bits)?;
+        if mode == 0b0111 {
+            let assign = read(8, &data, &mut pos_bits)?;
+            if assign != 26 {
+                return Err(format!("unexpected ECI assignment {assign}"));
+            }
+            eci = Some(26);
+            mode = read(4, &data, &mut pos_bits)?;
+        }
+        if mode != 0b0100 {
+            return Err(format!("expected byte mode, got {mode:#06b}"));
+        }
+        let count_bits = if version <= 9 { 8 } else { 16 };
+        let len = read(count_bits, &data, &mut pos_bits)? as usize;
+        let mut payload = Vec::with_capacity(len);
+        for _ in 0..len {
+            payload.push(read(8, &data, &mut pos_bits)? as u8);
+        }
+        let _ = &mut data;
+        Ok((payload, eci.map(|_| 26)))
+    }
+
+    #[test]
+    fn independent_decoder_roundtrips_all_versions_and_ecc_levels() {
+        let cases: [(QrEcc, u8, &str); 10] = [
+            (QrEcc::L, 1, "A"),
+            (QrEcc::M, 1, "HELLO"),
+            (QrEcc::Q, 2, "Quartile test 123"),
+            (QrEcc::H, 4, "High\nredundancy"),
+            (QrEcc::L, 7, "version seven block interleave"),
+            (QrEcc::M, 10, "0123456789 version ten sixteen bit count"),
+            (QrEcc::Q, 20, "Q level version 20 payload"),
+            (QrEcc::H, 27, "H level version 27 payload"),
+            (QrEcc::L, 40, "version 40 max block groups"),
+            (QrEcc::M, 40, "v40 m level payload 1234567890"),
+        ];
+        for (ecc, version, text) in cases {
+            let qr = encode_qr_options(text, ecc, None, Some(version), None).unwrap();
+            let (payload, eci) = decode_payload(&qr).unwrap_or_else(|e| panic!("decode v{version} {}: {e}", ecc.as_str()));
+            assert_eq!(String::from_utf8(payload).unwrap(), text, "v{version} {}", ecc.as_str());
+            assert_eq!(eci, None);
+        }
+        // UTF-8 ECI round-trip on a larger version.
+        let text = "OpenSight café 日本語 QR";
+        let qr = encode_qr_options(text, QrEcc::Q, Some(5), Some(12), Some(true)).unwrap();
+        let (payload, eci) = decode_payload(&qr).unwrap();
+        assert_eq!(String::from_utf8(payload).unwrap(), text);
+        assert_eq!(eci, Some(26));
+    }
+
+    fn matrix_fnv(qr: &QrCode) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for y in 0..qr.size {
+            for x in 0..qr.size {
+                h ^= if qr.is_dark(x, y) { b'1' as u64 } else { b'0' as u64 };
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn reference_hashes_cover_all_ecc_levels_versions_and_eci() {
+        // FNV-1a 64 of the matrix rows, cross-checked against an independent
+        // ISO/IEC 18004 encoder for forced versions/masks and auto selection.
+        let forced: [(QrEcc, u8, u8, &str, usize, u64); 10] = [
+            (QrEcc::L, 1, 2, "x", 21, 14746440896940038455),
+            (QrEcc::L, 10, 2, "x", 57, 7127358023324583173),
+            (QrEcc::L, 40, 5, "Ref-L-v40", 177, 5952494959233638951),
+            (QrEcc::M, 1, 2, "x", 21, 14727175110459261933),
+            (QrEcc::M, 10, 5, "Ref-M-v10", 57, 5405062708503424177),
+            (QrEcc::M, 20, 2, "x", 97, 12578214268786678569),
+            (QrEcc::Q, 1, 2, "x", 21, 80815214096465923),
+            (QrEcc::Q, 27, 2, "x", 125, 6647843517817683239),
+            (QrEcc::H, 1, 2, "x", 21, 3024031393078789161),
+            (QrEcc::H, 40, 2, "x", 177, 11563201860450676575),
+        ];
+        for (ecc, version, mask, text, size, hash) in forced {
+            let qr = encode_qr_options(text, ecc, Some(mask), Some(version), Some(false)).unwrap();
+            assert_eq!((qr.size, qr.mask), (size, mask), "v{version} {}", ecc.as_str());
+            assert_eq!(matrix_fnv(&qr), hash, "reference hash v{version} {}", ecc.as_str());
+            assert_eq!(decode_payload(&qr).unwrap().0, text.as_bytes());
+        }
+        let auto: [(QrEcc, &str, u8, u8, usize, u64, bool); 7] = [
+            (QrEcc::L, "OPENSIGHT 00:00:00:00", 2, 2, 25, 5624686077567627947, false),
+            (QrEcc::M, "Hello, World! 1234567890", 2, 2, 25, 15792822063120026433, false),
+            (QrEcc::Q, "https://example.invalid/path?x=1&y=2", 4, 2, 33, 15556053790502718956, false),
+            (QrEcc::H, "High ECC payload with some length 0123456789", 5, 2, 37, 7766892331744541783, false),
+            (QrEcc::L, "OpénSight 世界 UTF-8 ECI test", 3, 7, 29, 5082650026725211945, true),
+            (QrEcc::Q, "café 日本", 2, 1, 25, 10785486366299982915, true),
+            (QrEcc::L, "ASCII comp", 1, 2, 21, 2511083065191622795, false),
+        ];
+        for (ecc, text, version, mask, size, hash, eci) in auto {
+            let qr = encode_qr_ecc(text, ecc).unwrap();
+            assert_eq!(
+                (qr.version, qr.mask, qr.size, qr.eci),
+                (version, mask, size, eci),
+                "auto {text:?} {}",
+                ecc.as_str()
+            );
+            assert_eq!(matrix_fnv(&qr), hash, "auto reference hash {text:?}");
+            assert_eq!(String::from_utf8(decode_payload(&qr).unwrap().0).unwrap(), text);
         }
     }
 
@@ -633,7 +1116,7 @@ mod tests {
         // Version 2-L, mask 2 matrix for "OPENSIGHT 00:00:00:00" (cross-checked
         // against an independent ISO/IEC 18004 encoder).
         let qr = encode_qr("OPENSIGHT 00:00:00:00").unwrap();
-        assert_eq!((qr.version, qr.mask, qr.size), (2, 2, 25));
+        assert_eq!((qr.version, qr.mask, qr.size, qr.ecc), (2, 2, 25, QrEcc::L));
         let expected = [
             "1111111000101010001111111",
             "1000001010100001001000001",
@@ -665,6 +1148,8 @@ mod tests {
             let got: String = (0..qr.size).map(|x| if qr.is_dark(x, y) { '1' } else { '0' }).collect();
             assert_eq!(&got, row, "row {y}");
         }
+        let qr8 = encode_qr_options("A", QrEcc::H, Some(3), None, None).unwrap();
+        assert_eq!((qr8.version, qr8.ecc, qr8.mask), (1, QrEcc::H, 3));
     }
 
     #[test]
@@ -672,21 +1157,19 @@ mod tests {
         let auto = encode_qr("OPENSIGHT 00:00:00:00").unwrap();
         assert!(auto.mask < 8);
         assert_eq!(auto.version, 2);
-        // The automatic choice must equal the same version encoded with that fixed mask.
         let fixed = encode_qr_with_mask("OPENSIGHT 00:00:00:00", auto.mask).unwrap();
         assert_eq!(fixed, auto);
-        for mask in 0..8 {
-            let fixed = encode_qr_with_mask("OPENSIGHT 00:00:00:00", mask).unwrap();
-            assert_eq!(fixed.mask, mask);
-            // Format bits must encode the forced mask.
-            let bits = format_bits(mask);
-            assert_eq!(fixed.is_dark(8, 0), (bits & 1) != 0);
+        for ecc in [QrEcc::L, QrEcc::M, QrEcc::Q, QrEcc::H] {
+            for mask in 0..8 {
+                let fixed = encode_qr_options("MASK TEST", ecc, Some(mask), None, Some(false)).unwrap();
+                assert_eq!(fixed.mask, mask);
+                let bits = format_bits(ecc, mask);
+                assert_eq!(fixed.is_dark(8, 0), (bits & 1) != 0);
+                assert_eq!(decode_payload(&fixed).unwrap().0, b"MASK TEST");
+            }
         }
         assert_eq!(encode_qr_with_mask("X", 8).unwrap_err(), "mask must be 0..=7");
         assert!(encode_qr("").is_err());
-        assert!(encode_qr(&"a".repeat(231)).is_err());
-        assert!(encode_qr(&"a".repeat(230)).is_ok());
-        // Deterministic output.
         assert_eq!(encode_qr("determinism").unwrap(), encode_qr("determinism").unwrap());
     }
 }

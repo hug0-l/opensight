@@ -29,6 +29,7 @@ pub struct ExportRequest {
     pub encode_opts: Option<crate::hwaccel::EncodeOptions>,
     pub explicit_encoder: Option<String>,
     pub hw_decode: Option<String>,
+    pub tone_map: Option<crate::ffmpeg::CpuToneMapOptions>,
 }
 
 struct Job {
@@ -49,8 +50,11 @@ struct Job {
     hw_decode_used: Option<String>,
     hw_decode_fallback: bool,
     attempts: u32,
+    tone_map: Option<Value>,
+    stream_copy: bool,
+    hw_fallback_reason: Option<String>,
     cancel: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
+    children: Vec<Arc<Mutex<Option<Child>>>>,
 }
 
 impl Job {
@@ -75,6 +79,9 @@ impl Job {
                 "used": self.hw_decode_used,
                 "fallback": self.hw_decode_fallback,
             },
+            "tone_map": self.tone_map,
+            "stream_copy": self.stream_copy,
+            "hw_fallback_reason": self.hw_fallback_reason,
             "attempts": self.attempts,
         })
     }
@@ -115,7 +122,10 @@ impl ExportRegistry {
     pub fn start(&self, req: ExportRequest) -> Value {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let cancel = Arc::new(AtomicBool::new(false));
-        let child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let children: Vec<Arc<Mutex<Option<Child>>>> = (0..2)
+            .map(|_| Arc::new(Mutex::new(None::<Child>)))
+            .collect();
+        let stream_copy = req.encode_opts.is_none() && req.tone_map.is_none() && args_copy_video(&req.args);
         let job = Job {
             id,
             status: "running".into(),
@@ -134,13 +144,16 @@ impl ExportRegistry {
             hw_decode_used: None,
             hw_decode_fallback: false,
             attempts: 0,
+            tone_map: None,
+            stream_copy,
+            hw_fallback_reason: None,
             cancel: Arc::clone(&cancel),
-            child: Arc::clone(&child),
+            children: children.clone(),
         };
         let snapshot = job.to_json();
         lock_jobs(&self.inner).push(job);
         let inner = Arc::clone(&self.inner);
-        std::thread::spawn(move || run_job(inner, id, req, cancel, child));
+        std::thread::spawn(move || run_job(inner, id, req, cancel, children));
         snapshot
     }
 
@@ -163,9 +176,11 @@ impl ExportRegistry {
             return Ok(job.to_json());
         }
         job.cancel.store(true, Ordering::SeqCst);
-        if let Ok(mut slot) = job.child.lock() {
-            if let Some(child) = slot.as_mut() {
-                let _ = child.kill();
+        for slot in &job.children {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(child) = guard.as_mut() {
+                    let _ = child.kill();
+                }
             }
         }
         let mut out = job.to_json();
@@ -189,6 +204,34 @@ fn update_job<F: FnOnce(&mut Job)>(inner: &Arc<Inner>, id: u64, f: F) {
     if let Some(job) = jobs.iter_mut().find(|j| j.id == id) {
         f(job);
     }
+}
+
+fn args_copy_video(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if a == "-c" || a == "-c:v" || a == "-vcodec" || a == "-codec:v" {
+            if let Some(val) = iter.next() {
+                if val == "copy" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn output_is_webm_family(extra_args: &[String], output: &str) -> bool {
+    let mut iter = extra_args.iter();
+    while let Some(a) = iter.next() {
+        if a == "-f" {
+            if let Some(fmt) = iter.next() {
+                let fmt = fmt.trim().to_ascii_lowercase();
+                return fmt == "webm" || fmt == "matroska";
+            }
+        }
+    }
+    let lower = output.to_ascii_lowercase();
+    lower.ends_with(".webm") || lower.ends_with(".mkv") || lower.ends_with(".mka")
 }
 
 fn has_video_codec_arg(args: &[String]) -> bool {
@@ -229,15 +272,27 @@ fn build_ffmpeg_args(
             args.extend(["-c:v".into(), enc.to_string()]);
             args.extend(encoder_extras.iter().cloned());
             if !is_hw && (enc == "libx264" || enc == "libx265") {
-                args.extend(["-preset".into(), "veryfast".into(), "-pix_fmt".into(), "yuv420p".into()]);
+                args.extend(["-preset".into(), "veryfast".into()]);
+                let has_pix = req.args.iter().any(|a| a == "-pix_fmt" || a == "-pixel_format");
+                if !has_pix {
+                    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+                }
+            }
+            if !is_hw && enc == "libvpx-vp9" {
+                let has_pix = req.args.iter().any(|a| a == "-pix_fmt" || a == "-pixel_format");
+                if opts.is_none_or(|o| o.bitrate.is_none()) {
+                    args.extend(["-b:v".into(), "0".into(), "-crf".into(), "32".into()]);
+                }
+                if !has_pix {
+                    args.extend(["-pix_fmt".into(), "yuv420p".into()]);
+                }
             }
             if let Some(o) = opts {
                 if let Some(bitrate) = &o.bitrate {
-                    args.extend([
-                        "-b:v".into(), bitrate.clone(),
-                        "-maxrate".into(), bitrate.clone(),
-                        "-bufsize".into(), bitrate.clone(),
-                    ]);
+                    args.extend(["-b:v".into(), bitrate.clone()]);
+                    if enc != "libvpx-vp9" {
+                        args.extend(["-maxrate".into(), bitrate.clone(), "-bufsize".into(), bitrate.clone()]);
+                    }
                 }
             }
             let has_audio = req
@@ -245,7 +300,11 @@ fn build_ffmpeg_args(
                 .iter()
                 .any(|a| a == "-c:a" || a == "-acodec" || a == "-codec:a" || a == "-an");
             if !has_audio {
-                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
+                if output_is_webm_family(&req.args, &req.output) {
+                    args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), "128k".into()]);
+                } else {
+                    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
+                }
             }
         }
     }
@@ -383,8 +442,13 @@ fn run_job(
     id: u64,
     req: ExportRequest,
     cancel: Arc<AtomicBool>,
-    child_slot: Arc<Mutex<Option<Child>>>,
+    children: Vec<Arc<Mutex<Option<Child>>>>,
 ) {
+    if let Some(tm) = req.tone_map.clone() {
+        run_tone_map_job(&inner, id, &req, &tm, &cancel, &children);
+        return;
+    }
+    let child_slot = &children[0];
     // Probe input duration for progress reporting (optional).
     let duration_ms: Option<f64> = crate::ffmpeg::probe_json(&req.input)
         .ok()
@@ -402,8 +466,13 @@ fn run_job(
             job.progress = None;
             job.finished_at = Some(now_ms());
             job.size = None;
-            if let Ok(mut slot) = job.child.lock() {
-                *slot = None;
+            for slot in &job.children {
+                if let Ok(mut g) = slot.lock() {
+                    if let Some(mut c) = g.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
             }
         });
     };
@@ -414,8 +483,13 @@ fn run_job(
             job.error = msg;
             job.finished_at = Some(now_ms());
             job.progress = None;
-            if let Ok(mut slot) = job.child.lock() {
-                *slot = None;
+            for slot in &job.children {
+                if let Ok(mut g) = slot.lock() {
+                    if let Some(mut c) = g.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
             }
         });
     };
@@ -432,6 +506,8 @@ fn run_job(
     }
     let mut encodings: Vec<Encoding> = Vec::new();
     let mut low_priority = false;
+    let mut initial_fallback_reason: Option<String> = None;
+    let mut hardware_fail_reason: Option<String> = None;
     if let Some(opts_in) = req.encode_opts.clone() {
         let mut eff = opts_in;
         if let Some(ex) = &req.explicit_encoder {
@@ -441,21 +517,95 @@ fn run_job(
         }
         low_priority = eff.low_priority;
         let codec = crate::hwaccel::requested_codec(&eff).unwrap_or_else(|| "h264".to_string());
-        let resolved = match crate::hwaccel::resolve_encoder(&codec, &eff) {
-            Ok(r) => r,
-            Err(e) => {
-                finish_error(&inner, e);
-                return;
-            }
-        };
         let inject = !has_video_codec_arg(&req.args);
-        let (encoder, hardware, vendor) = resolved;
-        if inject && hardware && !eff.force_gpu {
-            let cpu = crate::hwaccel::cpu_encoder(&codec).to_string();
-            encodings.push(Encoding::Injected { encoder: cpu, hardware: false, vendor: "cpu".into(), inject, opts: eff.clone() });
-            encodings.insert(0, Encoding::Injected { encoder, hardware: true, vendor, inject, opts: eff });
+        let explicit_cpu = eff.encoder.as_deref().is_some_and(|e| {
+            e == "copy" || e.starts_with("lib") || e.eq_ignore_ascii_case("mpeg2") || e.eq_ignore_ascii_case("mpeg2video")
+        });
+        let prefer_cpu = eff
+            .prefer
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .all(|t| t == "cpu");
+        let hw_requested = inject && !explicit_cpu && !prefer_cpu;
+        if codec == "vp9" {
+            let webm_family = output_is_webm_family(&req.args, &req.output);
+            let hw = if hw_requested && webm_family {
+                crate::hwaccel::resolve_webm_hw_encoder(&eff)
+            } else {
+                None
+            };
+            if let Some((enc, vend)) = hw {
+                if inject && !eff.force_gpu {
+                    encodings.push(Encoding::Injected {
+                        encoder: "libvpx-vp9".into(),
+                        hardware: false,
+                        vendor: "cpu".into(),
+                        inject,
+                        opts: eff.clone(),
+                    });
+                    encodings.insert(
+                        0,
+                        Encoding::Injected { encoder: enc, hardware: true, vendor: vend, inject, opts: eff },
+                    );
+                } else {
+                    encodings.push(Encoding::Injected { encoder: enc, hardware: true, vendor: vend, inject, opts: eff });
+                }
+            } else {
+                if eff.force_gpu {
+                    finish_error(
+                        &inner,
+                        if !webm_family {
+                            format!(
+                                "VP9 hardware encoding requires a WebM or Matroska container (output '{}'); use container webm/mkv or disable hardware render",
+                                req.output
+                            )
+                        } else {
+                            "forced GPU encode unavailable for vp9 (no usable hardware VP9 encoder vp9_qsv/vp9_vaapi on this machine; WebM hardware AV1 is selected only when codec override is av1)".into()
+                        },
+                    );
+                    return;
+                }
+                if hw_requested {
+                    initial_fallback_reason = Some(if !webm_family {
+                        format!(
+                            "VP9 hardware encoders are only selected for WebM/Matroska containers (output '{}'); using CPU libvpx-vp9",
+                            req.output
+                        )
+                    } else {
+                        "no usable hardware VP9 encoder (checked vp9_qsv, vp9_vaapi); using CPU libvpx-vp9".into()
+                    });
+                }
+                encodings.push(Encoding::Injected {
+                    encoder: "libvpx-vp9".into(),
+                    hardware: false,
+                    vendor: "cpu".into(),
+                    inject,
+                    opts: eff,
+                });
+            }
         } else {
-            encodings.push(Encoding::Injected { encoder, hardware, vendor, inject, opts: eff });
+            let resolved = match crate::hwaccel::resolve_encoder(&codec, &eff) {
+                Ok(r) => r,
+                Err(e) => {
+                    finish_error(&inner, e);
+                    return;
+                }
+            };
+            let (encoder, hardware, vendor) = resolved;
+            if inject && hw_requested && !hardware {
+                initial_fallback_reason = Some(format!(
+                    "no usable hardware encoder for {codec} (prefer '{}'); using CPU {encoder}",
+                    eff.prefer
+                ));
+            }
+            if inject && hardware && !eff.force_gpu {
+                let cpu = crate::hwaccel::cpu_encoder(&codec).to_string();
+                encodings.push(Encoding::Injected { encoder: cpu, hardware: false, vendor: "cpu".into(), inject, opts: eff.clone() });
+                encodings.insert(0, Encoding::Injected { encoder, hardware: true, vendor, inject, opts: eff });
+            } else {
+                encodings.push(Encoding::Injected { encoder, hardware, vendor, inject, opts: eff });
+            }
         }
     } else {
         encodings.push(Encoding::Legacy);
@@ -523,11 +673,18 @@ fn run_job(
                 }
                 let _ = &vendor;
             });
-            let outcome = run_attempt(&inner, id, &args, &cancel, &child_slot, duration_ms, low_priority);
+            let outcome = run_attempt(&inner, id, &args, &cancel, child_slot, duration_ms, low_priority);
             drop(permit);
             match outcome {
                 AttemptOutcome::Success => {
                     let size = std::fs::metadata(&req.output).ok().map(|m| m.len());
+                    let mut reason = initial_fallback_reason.clone();
+                    if !is_hw && encoder_name.is_some() {
+                        if let Some(hf) = &hardware_fail_reason {
+                            reason = Some(hf.clone());
+                        }
+                    }
+                    let copied = args_copy_video(&args);
                     update_job(&inner, id, |job| {
                         job.status = "ok".into();
                         job.error.clear();
@@ -536,6 +693,8 @@ fn run_job(
                         job.finished_at = Some(now_ms());
                         job.hw_decode_used = dec.clone();
                         job.hw_decode_fallback = requested_decode.is_some() && dec.is_none();
+                        job.stream_copy = copied;
+                        job.hw_fallback_reason = reason.clone();
                     });
                     return;
                 }
@@ -545,6 +704,13 @@ fn run_job(
                 }
                 AttemptOutcome::Failed(msg) => {
                     let _ = std::fs::remove_file(&req.output);
+                    if is_hw {
+                        hardware_fail_reason = Some(format!(
+                            "hardware encoder {} failed at runtime ({}); fell back to CPU",
+                            encoder_name.as_deref().unwrap_or("unknown"),
+                            msg.clone()
+                        ));
+                    }
                     last_err = Some(msg);
                     // Continue to the next candidate (CPU encoder fallback and/or CPU decode).
                 }
@@ -552,4 +718,87 @@ fn run_job(
         }
     }
     finish_error(&inner, last_err.unwrap_or_else(|| "ffmpeg failed".into()));
+}
+
+fn run_tone_map_job(
+    inner: &Arc<Inner>,
+    id: u64,
+    req: &ExportRequest,
+    tm: &crate::ffmpeg::CpuToneMapOptions,
+    cancel: &Arc<AtomicBool>,
+    children: &[Arc<Mutex<Option<Child>>>],
+) {
+    let output = req.output.clone();
+    let result = {
+        let mut progress = |p: f64| {
+            update_job(inner, id, |job| {
+                job.progress = Some(p.clamp(0.0, 0.999));
+            });
+        };
+        crate::ffmpeg::transcode_tone_map_cpu_job(&req.input, &req.output, tm, &req.args, cancel, children, &mut progress)
+    };
+    if cancel.load(Ordering::SeqCst) {
+        let _ = std::fs::remove_file(&output);
+        update_job(inner, id, |job| {
+            job.status = "cancelled".into();
+            job.error = "cancelled by user".into();
+            job.cancel_requested = true;
+            job.progress = None;
+            job.finished_at = Some(now_ms());
+            job.size = None;
+            job.tone_map = None;
+            for slot in &job.children {
+                if let Ok(mut g) = slot.lock() {
+                    if let Some(mut c) = g.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+            }
+        });
+        return;
+    }
+    match result {
+        Ok(report) => {
+            let size = report.get("size").and_then(Value::as_u64).or_else(|| std::fs::metadata(&output).ok().map(|m| m.len()));
+            let mut tone = report.clone();
+            if let Some(obj) = tone.as_object_mut() {
+                obj.insert("applied".into(), json!(true));
+                obj.insert("path".into(), json!("cpu-lut"));
+            }
+            update_job(inner, id, |job| {
+                job.status = "ok".into();
+                job.error.clear();
+                job.progress = Some(1.0);
+                job.size = size;
+                job.finished_at = Some(now_ms());
+                job.encoder = Some("cpu-lut".into());
+                job.hardware = Some(false);
+                job.tone_map = Some(tone);
+                for slot in &job.children {
+                    if let Ok(mut g) = slot.lock() {
+                        *g = None;
+                    }
+                }
+            });
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&output);
+            update_job(inner, id, |job| {
+                job.status = "error".into();
+                job.error = e;
+                job.finished_at = Some(now_ms());
+                job.progress = None;
+                job.tone_map = None;
+                for slot in &job.children {
+                    if let Ok(mut g) = slot.lock() {
+                        if let Some(mut c) = g.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                    }
+                }
+            });
+        }
+    }
 }

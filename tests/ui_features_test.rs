@@ -87,7 +87,7 @@ fn valid_signal(output: &str) -> Value {
             "pixel_format": "yuv420p", "field_order": "progressive",
             "pixel_aspect_ratio": "1:1", "color_space": "bt709",
             "range": "limited", "transfer": "bt709",
-            "base_pattern": "bars", "matte": "#101820",
+            "base_pattern": "bars", "matte": "#101820", "qr_ecc": "l",
             "overlays": ["frame_counter", "moving_rectangle", "noise", "random_rectangles", "picture_properties", "timecode", "qr"],
             "burn_in": "OPENSIGHT"
         },
@@ -136,6 +136,7 @@ fn test_signal_route_validation_errors_and_method() {
         (valid_signal(&out_s).tap(|v| v["video"]["matte"] = json!("red")), "matte"),
         (valid_signal(&out_s).tap(|v| v["video"]["overlays"] = json!(["barcode"])), "overlays"),
         (valid_signal(&out_s).tap(|v| v["video"]["burn_in"] = json!("x".repeat(33))), "burn_in"),
+        (valid_signal(&out_s).tap(|v| v["video"]["qr_ecc"] = json!("x")), "qr_ecc"),
         (valid_signal(&out_s).tap(|v| v["audio"]["sample_rate"] = json!(12345)), "sample_rate"),
         (valid_signal(&out_s).tap(|v| v["audio"]["format"] = json!("mp3")), "format"),
         (valid_signal(&out_s).tap(|v| v["audio"]["channels"] = json!(9)), "channels"),
@@ -245,6 +246,7 @@ fn test_signal_route_writes_mp4_and_ts_when_ffmpeg_available() {
     assert_eq!(v["video"]["transfer"], "bt709");
     assert_eq!(v["video"]["overlays"].as_array().unwrap().len(), 7);
     assert!(v["video"]["overlays"].as_array().unwrap().iter().any(|o| o == "qr"));
+    assert_eq!(v["video"]["qr_ecc"], "L");
     assert_eq!(v["audio"]["included"], true);
     let size = std::fs::metadata(&mp4).unwrap().len();
     assert!(size > 1000, "mp4 output too small: {size}");
@@ -587,7 +589,7 @@ fn ui_assets_include_all_new_dialogs_controls_and_wiring() {
         "signal-range", "signal-transfer", "signal-pattern", "signal-matte",
         "signal-burnin", "signal-overlay-frame_counter", "signal-overlay-moving_rectangle",
         "signal-overlay-noise", "signal-overlay-random_rectangles",
-        "signal-overlay-picture_properties", "signal-overlay-timecode", "signal-overlay-qr",
+        "signal-overlay-picture_properties", "signal-overlay-timecode", "signal-overlay-qr", "signal-qr-ecc",
         "signal-audio-include", "signal-audio-rate", "signal-audio-format",
         "signal-audio-channels", "signal-audio-content", "signal-audio-tone",
         "signal-audio-atten", "signal-hours", "signal-minutes", "signal-seconds",
@@ -677,12 +679,16 @@ fn ui_assets_include_all_new_dialogs_controls_and_wiring() {
         "runItunesValidation", "buildItunesPackage", "buildItunesMedia",
         "iTunesValidationTable", "ITUNES_PROFILES",
         "new-test-signal", "add-metadata", "support-info", "itunes-package", "export-progress",
+        "qr_ecc", "parseScaleFactor", "overrideAudioEncoder", "overrideCompatibilityError",
+        "audio_codec", "audio_bitrate", "mediaUrl", "stream_copy", "hw_fallback_reason",
+        "tone_map", "streamCopy", "hwFallbackReason", "toneMap",
     ] {
         assert!(APP_JS.contains(needle), "app.js missing wiring piece {needle}");
     }
+    assert!(APP_JS.contains("scale=${scale.text}") || APP_JS.contains("&scale="));
+    assert!(APP_JS.contains("signal-qr-ecc"));
     assert!(APP_JS.contains("SIGNAL_OVERLAYS = ['frame_counter', 'moving_rectangle', 'noise', 'random_rectangles', 'picture_properties', 'timecode', 'qr']"));
     assert!(APP_JS.contains("export-confirm-edit") || APP_JS.contains("export-confirm"));
-    assert!(APP_JS.contains("scale=${scale.text}") || APP_JS.contains("&scale="));
     assert!(APP_JS.contains("postJson('/api/export/cancel'"));
     assert!(APP_JS.contains("fetchJson(`/api/export/status?id=${job.serverId}`)"));
     for needle in [
@@ -813,10 +819,10 @@ fn export_job_routes_validate_and_run_to_completion() {
     }
     let input = write_tmp("async_in", "wav", &sample_wav_bytes(0.3));
     let output = tmp_path("async_out", "wav");
-    // tone_map is synchronous-only and rejected for async jobs.
+    // tone_map is accepted for async jobs; malformed tone_map options are 400.
     let bad = state.handle(&post("/api/export/start", json!({
         "input": input.to_string_lossy(), "output": output.to_string_lossy(),
-        "args": ["-c", "copy"], "tone_map": {"transfer": "pq"}
+        "args": ["-c", "copy"], "tone_map": {}
     })));
     assert_eq!(bad.status, 400);
     assert!(body_json(&bad)["error"].as_str().unwrap().contains("tone_map"));
@@ -850,6 +856,9 @@ fn export_job_routes_validate_and_run_to_completion() {
     assert!(job["size"].as_u64().unwrap() > 0);
     assert_eq!(job["progress"].as_f64(), Some(1.0));
     assert!(job["finished_at"].as_u64().is_some());
+    assert_eq!(job["stream_copy"], true, "copy job must report stream_copy");
+    assert!(job["tone_map"].is_null());
+    assert!(job["hw_fallback_reason"].is_null());
     assert_eq!(job["hw_decode"]["requested"], Value::Null);
     assert!(output.exists() && std::fs::metadata(&output).unwrap().len() == job["size"].as_u64().unwrap());
 
@@ -1089,7 +1098,8 @@ fn document_edit_export_overrides_validate_merge_and_clear() {
         "value": {
             "codec": "h264", "bitrate": "5M", "bit_depth": 10,
             "chroma_subsampling": "4:2:2", "alpha_channel": true,
-            "duration_ms": 2500, "frame_rate": 30, "container": "ts"
+            "duration_ms": 2500, "frame_rate": 30, "container": "ts",
+            "audio_codec": "aac", "audio_bitrate": "128k", "scale": "50%"
         }
     })));
     assert_eq!(resp.status, 200, "{}", body_text(&resp));
@@ -1103,11 +1113,14 @@ fn document_edit_export_overrides_validate_merge_and_clear() {
     assert_eq!(ov["duration_ms"], 2500);
     assert_eq!(ov["frame_rate"].as_f64(), Some(30.0));
     assert_eq!(ov["container"], "ts");
+    assert_eq!(ov["audio_codec"], "aac");
+    assert_eq!(ov["audio_bitrate"], "128k");
+    assert_eq!(ov["scale"], "1/2", "percentage scale normalises to a reduced fraction");
 
     // Partial update merges and null/empty values clear individual keys.
     let resp = state.handle(&post("/api/document/edit", json!({
         "field": "export_overrides",
-        "value": { "bitrate": "8000k", "codec": null, "frame_rate": "29.97", "video_codec": "hevc" }
+        "value": { "bitrate": "8000k", "codec": null, "frame_rate": "29.97", "video_codec": "hevc", "scale": "1/4", "audio_bitrate": "192k" }
     })));
     assert_eq!(resp.status, 200, "{}", body_text(&resp));
     let s = body_json(&state.handle(&get("/api/state")));
@@ -1116,6 +1129,8 @@ fn document_edit_export_overrides_validate_merge_and_clear() {
     assert_eq!(ov["bitrate"], "8000k");
     assert_eq!(ov["frame_rate"].as_f64(), Some(29.97));
     assert_eq!(ov["bit_depth"], 10);
+    assert_eq!(ov["scale"], "1/4");
+    assert_eq!(ov["audio_bitrate"], "192k");
 
     // Clearing a key via null.
     let resp = state.handle(&post("/api/document/edit", json!({ "field": "export_overrides", "value": { "alpha_channel": null, "container": "" } })));
@@ -1138,6 +1153,11 @@ fn document_edit_export_overrides_validate_merge_and_clear() {
         json!({"alpha_channel": "yes"}),
         json!({"duration_ms": 0}),
         json!({"container": "avi"}),
+        json!({"audio_codec": "vorbis"}),
+        json!({"audio_bitrate": "fast"}),
+        json!({"scale": "2/1"}),
+        json!({"scale": "200%"}),
+        json!({"scale": "abc"}),
         json!({"unknown_key": 1}),
     ] {
         let resp = state.handle(&post("/api/document/edit", json!({ "field": "export_overrides", "value": value.clone() })));
@@ -1158,4 +1178,316 @@ fn document_edit_export_overrides_validate_merge_and_clear() {
     let s = body_json(&state.handle(&get("/api/state")));
     assert_eq!(s["edits"]["export_overrides"], json!({}));
     let _ = std::fs::remove_file(&mp4);
+}
+
+// ---------------------------------------------------------------------------
+// Final follow-up tests: tone-map async, deterministic decode fallback, WebM VP9,
+// audio/scale overrides, compatibility guidance, scaled media proxy
+// ---------------------------------------------------------------------------
+
+#[test]
+fn export_job_supports_tone_map_and_cancellation() {
+    if !ffmpeg_available() {
+        eprintln!("skipping async tone-map job test: ffmpeg not available");
+        return;
+    }
+    let mut state = UiState::new();
+    let input = make_real_mp4("tmjob_in", "0.4", "160", "90");
+    let output = tmp_path("tmjob_out", "mp4");
+    let resp = state.handle(&post("/api/export/start", json!({
+        "input": input.to_string_lossy(),
+        "output": output.to_string_lossy(),
+        "args": [],
+        "tone_map": {"transfer": "pq", "max_display_luminance": 1000}
+    })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    let id = body_json(&resp)["id"].as_u64().unwrap();
+    let mut finished = None;
+    for _ in 0..400 {
+        let s = body_json(&state.handle(&get(&format!("/api/export/status?id={id}"))));
+        let job = &s["job"];
+        if job["status"] != "running" {
+            finished = Some(job.clone());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let job = finished.expect("async tone-map job must finish");
+    assert_eq!(job["status"], "ok", "tone-map job failed: {job}");
+    assert!(job["size"].as_u64().unwrap() > 0);
+    assert_eq!(job["progress"].as_f64(), Some(1.0));
+    assert_eq!(job["tone_map"]["applied"], true);
+    assert_eq!(job["tone_map"]["path"], "cpu-lut");
+    assert_eq!(job["tone_map"]["cpuLut"], true);
+    assert_eq!(job["tone_map"]["width"], 160);
+    assert_eq!(job["tone_map"]["height"], 90);
+    assert!(job["tone_map"]["frames"].as_u64().unwrap() >= 1);
+    assert_eq!(job["stream_copy"], false);
+    assert!(output.exists() && std::fs::metadata(&output).unwrap().len() == job["size"].as_u64().unwrap());
+    let probe = opensight_engine::ffmpeg::probe_json(output.to_str().unwrap()).expect("probe tone-map output");
+    assert!(probe["streams"].as_array().unwrap().iter().any(|s| s["codec_type"] == "video"));
+
+    // Cancellable tone-map: use a longer/larger input and slow encoder, then cancel.
+    let long_in = make_real_mp4("tmjob_long", "10", "640", "360");
+    let cancel_out = tmp_path("tmjob_cancel", "mp4");
+    let resp = state.handle(&post("/api/export/start", json!({
+        "input": long_in.to_string_lossy(),
+        "output": cancel_out.to_string_lossy(),
+        "args": ["-c:v", "libx264", "-preset", "slow", "-crf", "18", "-pix_fmt", "yuv420p"],
+        "tone_map": {"transfer": "hlg", "max_display_luminance": 1000}
+    })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    let cid = body_json(&resp)["id"].as_u64().unwrap();
+    // Give the worker a moment to spawn decoder+encoder, then cancel.
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    let cancel = state.handle(&post("/api/export/cancel", json!({ "id": cid })));
+    assert_eq!(cancel.status, 200, "{}", body_text(&cancel));
+    let started = std::time::Instant::now();
+    let mut cancelled = None;
+    while started.elapsed() < std::time::Duration::from_secs(5) {
+        let s = body_json(&state.handle(&get(&format!("/api/export/status?id={cid}"))));
+        let job = &s["job"];
+        if job["status"] != "running" {
+            cancelled = Some(job.clone());
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let job = cancelled.expect("tone-map job must cancel within 5 s");
+    assert_eq!(job["status"], "cancelled", "job: {job}");
+    assert_eq!(job["cancel_requested"], true);
+    assert!(job["error"].as_str().unwrap_or("").contains("cancelled"));
+    assert!(!cancel_out.exists(), "cancelled tone-map partial output must be removed");
+    let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_file(&output);
+    let _ = std::fs::remove_file(&long_in);
+}
+
+#[test]
+fn hardware_decode_retry_and_fallback_report_are_deterministic() {
+    if !ffmpeg_available() {
+        eprintln!("skipping deterministic hw_decode fallback test: ffmpeg not available");
+        return;
+    }
+    assert_eq!(opensight_engine::ffmpeg::hw_decode_candidate_plan(None), vec![None]);
+    assert_eq!(
+        opensight_engine::ffmpeg::hw_decode_candidate_plan(Some("auto")),
+        vec![Some("auto".to_string()), None]
+    );
+    let input = write_tmp("hwdec_fb_in", "wav", &sample_wav_bytes(0.15));
+    let output = tmp_path("hwdec_fb_out", "wav");
+    let args = vec!["-c".to_string(), "copy".to_string()];
+    let candidates = vec![Some("definitely-invalid-hwaccel".to_string()), None];
+    let report = opensight_engine::ffmpeg::transcode_with_decode_plan(
+        input.to_str().unwrap(),
+        output.to_str().unwrap(),
+        &args,
+        Some("forced-invalid"),
+        &candidates,
+    )
+    .expect("first invalid hw decode attempt must fail and CPU retry must succeed");
+    assert_eq!(report["hw_decode"]["requested"], "forced-invalid");
+    assert!(report["hw_decode"]["used"].is_null());
+    assert_eq!(report["hw_decode"]["fallback"], true);
+    assert_eq!(report["hw_decode"]["attempts"], 2);
+    assert_eq!(report["stream_copy"], true);
+    assert!(std::fs::metadata(&output).unwrap().len() > 0);
+
+    // A plan with only the failing hardware attempt reports an error and cleans partial output.
+    let bad = tmp_path("hwdec_fb_bad", "wav");
+    let err = opensight_engine::ffmpeg::transcode_with_decode_plan(
+        input.to_str().unwrap(),
+        bad.to_str().unwrap(),
+        &args,
+        Some("forced-invalid"),
+        &[Some("definitely-invalid-hwaccel".to_string())],
+    )
+    .unwrap_err();
+    assert!(err.contains("ffmpeg failed"), "unexpected error: {err}");
+    assert!(!bad.exists(), "failed decode attempt must remove partial output");
+
+    // Route-level requested/attempts/fallback fields stay consistent for a valid API.
+    let mut state = UiState::new();
+    let out2 = tmp_path("hwdec_fb_route", "wav");
+    let resp = state.handle(&post("/api/transcode", json!({
+        "input": input.to_string_lossy(), "output": out2.to_string_lossy(),
+        "args": ["-c", "copy"], "hw_decode": "qsv"
+    })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    let v = body_json(&resp);
+    assert_eq!(v["hw_decode"]["requested"], "qsv");
+    assert!(v["hw_decode"]["attempts"].as_u64().unwrap() >= 1);
+    assert_eq!(v["hw_decode"]["fallback"], v["hw_decode"]["used"].is_null());
+    assert_eq!(v["stream_copy"], true);
+    let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_file(&output);
+    let _ = std::fs::remove_file(&out2);
+}
+
+#[test]
+fn hardware_render_vp9_webm_copy_and_override_guidance() {
+    if !ffmpeg_available() {
+        eprintln!("skipping hardware render/override guidance test: ffmpeg not available");
+        return;
+    }
+    let mut state = UiState::new();
+    let input = make_real_mp4("hwr_in", "0.5", "320", "180");
+    let input_s = input.to_string_lossy().into_owned();
+
+    // Stream copy: remains real stream copy with no encoder injected.
+    let copy_out = tmp_path("hwr_copy", "mp4");
+    let resp = state.handle(&post("/api/transcode", json!({
+        "input": input_s, "output": copy_out.to_string_lossy(), "args": ["-c", "copy"]
+    })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    let v = body_json(&resp);
+    assert_eq!(v["stream_copy"], true);
+    assert!(v.get("encoder").is_none(), "copy must not claim an encoder: {v}");
+    let probe = opensight_engine::ffmpeg::probe_json(copy_out.to_str().unwrap()).unwrap();
+    let vstream = probe["streams"].as_array().unwrap().iter().find(|s| s["codec_type"] == "video").unwrap();
+    assert_eq!(vstream["codec_name"], "h264", "copy must preserve source codec");
+
+    // WebM VP9 hardware-render request: selects hardware VP9 when usable, otherwise
+    // falls back to CPU libvpx-vp9 with an explicit fallback reason.
+    let webm_out = tmp_path("hwr_vp9", "webm");
+    let resp = state.handle(&post("/api/transcode", json!({
+        "input": input_s, "output": webm_out.to_string_lossy(), "args": [],
+        "codec": "vp9", "prefer": "auto", "hwaccel": "auto", "bitrate": "400k"
+    })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    let v = body_json(&resp);
+    assert_eq!(v["codec"], "vp9");
+    assert_eq!(v["stream_copy"], false);
+    let enc = v["encoder"].as_str().unwrap();
+    assert_eq!(v["hardware"], enc != "libvpx-vp9", "hardware flag must match encoder: {v}");
+    if enc == "libvpx-vp9" {
+        let reason = v["hw_fallback_reason"].as_str().expect("fallback reason must be reported");
+        assert!(reason.contains("VP9") || reason.contains("vp9") || reason.contains("WebM"), "{reason}");
+    } else {
+        assert!(enc.starts_with("vp9_"), "unexpected hardware VP9 encoder {enc}");
+    }
+    let probe = opensight_engine::ffmpeg::probe_json(webm_out.to_str().unwrap()).unwrap();
+    let vstream = probe["streams"].as_array().unwrap().iter().find(|s| s["codec_type"] == "video").unwrap();
+    assert_eq!(vstream["codec_name"], "vp9");
+
+    // VP9 hardware request targeting MP4 with force_gpu is rejected with container guidance (422).
+    let mp4_out = tmp_path("hwr_vp9_bad", "mp4");
+    let resp = state.handle(&post("/api/transcode", json!({
+        "input": input_s, "output": mp4_out.to_string_lossy(), "args": [],
+        "codec": "vp9", "prefer": "auto", "force_gpu": true
+    })));
+    assert_eq!(resp.status, 422, "{}", body_text(&resp));
+    let err = body_json(&resp)["error"].as_str().unwrap_or("").to_string();
+    assert!(err.contains("WebM") || err.contains("Matroska"), "guidance: {err}");
+
+    // Container/codec and pixel/bit-depth/alpha compatibility guidance (422).
+    let compat_cases = [
+        (json!({"codec": "h264", "container": "webm"}), "WebM"),
+        (json!({"codec": "hevc", "container": "webm"}), "WebM"),
+        (json!({"codec": "h264", "bit_depth": 10, "chroma_subsampling": "4:2:2"}), "hevc"),
+        (json!({"codec": "h264", "alpha_channel": true}), "alpha"),
+        (json!({"codec": "hevc", "alpha_channel": true}), "alpha"),
+        (json!({"codec": "av1", "alpha_channel": true}), "alpha"),
+        (json!({"codec": "vp9", "bit_depth": 10}), "10-bit"),
+        (json!({"codec": "vp9", "alpha_channel": true, "container": "mp4"}), "webm"),
+        (json!({"codec": "copy", "bit_depth": 10}), "copy"),
+        (json!({"audio_codec": "copy", "audio_bitrate": "128k"}), "audio_bitrate"),
+    ];
+    for (ov, needle) in compat_cases {
+        let out = tmp_path("hwr_bad", "mp4");
+        let resp = state.handle(&post("/api/transcode", json!({
+            "input": input_s, "output": out.to_string_lossy(), "args": [], "overrides": ov
+        })));
+        assert_eq!(resp.status, 422, "expected 422 for {ov}: {}", body_text(&resp));
+        let err = body_json(&resp)["error"].as_str().unwrap_or("").to_string();
+        assert!(err.to_lowercase().contains(&needle.to_lowercase()), "error for {ov} should mention {needle}: {err}");
+        assert!(!out.exists());
+    }
+
+    // Valid audio codec/bitrate + scale overrides produce a real scaled/encoded output.
+    let ov_out = tmp_path("hwr_ov", "mp4");
+    let resp = state.handle(&post("/api/transcode", json!({
+        "input": input_s, "output": ov_out.to_string_lossy(), "args": [],
+        "overrides": {"codec": "h264", "audio_codec": "aac", "audio_bitrate": "96k", "scale": "1/2", "pixel_format": "yuv420p"}
+    })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    let probe = opensight_engine::ffmpeg::probe_json(ov_out.to_str().unwrap()).unwrap();
+    let vstream = probe["streams"].as_array().unwrap().iter().find(|s| s["codec_type"] == "video").unwrap();
+    assert_eq!(vstream["width"], 160);
+    assert_eq!(vstream["height"], 90);
+    let astream = probe["streams"].as_array().unwrap().iter().find(|s| s["codec_type"] == "audio").expect("audio stream");
+    assert_eq!(astream["codec_name"], "aac");
+
+    let _ = std::fs::remove_file(&copy_out);
+    let _ = std::fs::remove_file(&webm_out);
+    let _ = std::fs::remove_file(&ov_out);
+    let _ = std::fs::remove_file(&input);
+}
+
+#[test]
+fn media_route_scaled_proxy_transcodes_caches_and_serves_range() {
+    if !ffmpeg_available() {
+        eprintln!("skipping scaled media proxy test: ffmpeg not available");
+        return;
+    }
+    let mut state = UiState::new();
+    let input = make_real_mp4("proxy_in", "0.5", "320", "180");
+    let q = query_path(&input.to_string_lossy());
+
+    // Invalid scale rejected with JSON 400.
+    for bad in ["0", "abc", "2/1", "200%", "1/0"] {
+        let resp = state.handle(&get(&format!("/api/media?path={q}&scale={bad}")));
+        assert_eq!(resp.status, 400, "scale={bad}: {}", body_text(&resp));
+        assert!(body_json(&resp)["error"].is_string());
+    }
+    // Unscaled response is the original media.
+    let full = state.handle(&get(&format!("/api/media?path={q}")));
+    assert_eq!(full.status, 200);
+    assert_eq!(full.content_type, "video/mp4");
+    let orig_len = std::fs::metadata(&input).unwrap().len() as usize;
+    assert_eq!(full.body.len(), orig_len);
+
+    // Scaled preview proxy: real H.264/AAC MP4 at half dimensions.
+    let scaled = state.handle(&get(&format!("/api/media?path={q}&scale=1/2")));
+    assert_eq!(scaled.status, 200, "{}", body_text(&scaled));
+    assert_eq!(scaled.content_type, "video/mp4");
+    assert!(scaled.headers.iter().any(|(k, v)| k == "X-Media-Proxy" && v == "scaled"));
+    assert!(scaled.headers.iter().any(|(k, v)| k == "X-Media-Scale" && v == "0.500"));
+    assert!(!scaled.body.is_empty() && scaled.body.len() != orig_len, "proxy should transcode the stream");
+    let proxy_path = tmp_path("proxy_saved", "mp4");
+    std::fs::write(&proxy_path, &scaled.body).unwrap();
+    let probe = opensight_engine::ffmpeg::probe_json(proxy_path.to_str().unwrap()).expect("probe scaled proxy output");
+    let vstream = probe["streams"].as_array().unwrap().iter().find(|s| s["codec_type"] == "video").unwrap();
+    assert_eq!(vstream["width"], 160);
+    assert_eq!(vstream["height"], 90);
+    assert_eq!(vstream["codec_name"], "h264");
+
+    // Cached response is byte-identical on a second request.
+    let cached = state.handle(&get(&format!("/api/media?path={q}&scale=1/2")));
+    assert_eq!(cached.status, 200);
+    assert_eq!(cached.body, scaled.body);
+
+    // Range requests work on the scaled proxy too.
+    let range_req = Request {
+        method: "GET".into(),
+        path: format!("/api/media?path={q}&scale=1/2"),
+        body: Vec::new(),
+        headers: vec![("Range".into(), "bytes=0-15".into())],
+    };
+    let ranged = state.handle(&range_req);
+    assert_eq!(ranged.status, 206, "{}", body_text(&ranged));
+    assert_eq!(ranged.content_type, "video/mp4");
+    assert_eq!(ranged.body, scaled.body[0..16]);
+    assert!(ranged.headers.iter().any(|(k, v)| k == "Content-Range" && v == &format!("bytes 0-15/{}", scaled.body.len())));
+
+    // Audio-only media ignores scale (served as the original WAV bytes).
+    let wav = write_tmp("proxy_wav", "wav", &sample_wav_bytes(0.1));
+    let wq = query_path(&wav.to_string_lossy());
+    let resp = state.handle(&get(&format!("/api/media?path={wq}&scale=1/2")));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    assert_eq!(resp.content_type, "audio/wav");
+    assert_eq!(resp.body, std::fs::read(&wav).unwrap());
+    let _ = std::fs::remove_file(&proxy_path);
+    let _ = std::fs::remove_file(&input);
+    let _ = std::fs::remove_file(&wav);
 }

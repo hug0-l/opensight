@@ -482,36 +482,44 @@ impl UiState {
         if !meta.is_file() {
             return Response::error(404, format!("not a file: {path}"));
         }
-        let total = meta.len();
-        if total > MAX_MEDIA_BYTES {
+        let total_orig = meta.len();
+        if total_orig > MAX_MEDIA_BYTES {
             return Response::error(413, format!("media file exceeds {MAX_MEDIA_BYTES} bytes"));
         }
-        let content_type = media_content_type(path);
-        let Some(range_spec) = range.map(str::trim).filter(|r| !r.is_empty()) else {
-            return match std::fs::read(path) {
-                Ok(body) => Response::new(200, content_type, body).with_header("Accept-Ranges", "bytes"),
-                Err(e) => Response::error(404, format!("cannot read {path}: {e}")),
+        let original_type = media_content_type(path);
+        // Optional decode-scale preview proxy: `/api/media?path=...&scale=1/4`
+        // transcodes/caches a smaller H.264/AAC MP4 via FFmpeg; audio-only files
+        // are served unchanged (scale has no effect on audio).
+        let mut proxy_scale: Option<f64> = None;
+        if let Some((_, raw_scale)) = params.iter().find(|(k, _)| k == "scale") {
+            let factor = match parse_frame_scale(raw_scale) {
+                Ok(f) => f,
+                Err(e) => return Response::error(e.status, e.message),
             };
-        };
-        let Some((start, end)) = parse_range(range_spec, total) else {
-            return Response::error(416, format!("range not satisfiable: {range_spec}"))
-                .with_header("Content-Range", format!("bytes */{total}"));
-        };
-        let len = (end - start + 1) as usize;
-        let mut file = match std::fs::File::open(path) {
-            Ok(f) => f,
-            Err(e) => return Response::error(404, format!("cannot read {path}: {e}")),
-        };
-        if let Err(e) = file.seek(SeekFrom::Start(start)) {
-            return Response::error(500, format!("cannot seek {path}: {e}"));
+            if factor < 1.0 {
+                match media_proxy_resolve(path, factor) {
+                    Ok(Some(proxy_path)) => {
+                        proxy_scale = Some(factor);
+                        let ctype = "video/mp4";
+                        let total = match std::fs::metadata(&proxy_path) {
+                            Ok(m) => m.len(),
+                            Err(e) => return Response::error(500, format!("cannot stat media proxy: {e}")),
+                        };
+                        if total > MAX_MEDIA_BYTES {
+                            return Response::error(413, format!("media proxy exceeds {MAX_MEDIA_BYTES} bytes"));
+                        }
+                        return serve_media_file(&proxy_path.to_string_lossy(), ctype, total, range, proxy_scale);
+                    }
+                    Ok(None) => {
+                        // Audio-only media: serve the original bytes unchanged.
+                    }
+                    Err((status, message)) => return Response::error(status, message),
+                }
+            } else {
+                proxy_scale = Some(factor);
+            }
         }
-        let mut body = vec![0u8; len];
-        if let Err(e) = file.read_exact(&mut body) {
-            return Response::error(500, format!("cannot read range from {path}: {e}"));
-        }
-        Response::new(206, content_type, body)
-            .with_header("Accept-Ranges", "bytes")
-            .with_header("Content-Range", format!("bytes {start}-{end}/{total}"))
+        serve_media_file(path, original_type, total_orig, range, proxy_scale)
     }
 
     /// `GET /api/frame?path=<file>&t=<secs>` — extract one PNG frame via FFmpeg.
@@ -641,6 +649,7 @@ impl UiState {
             let mut args = req.args.clone();
             if let Some(ov) = &req.overrides {
                 apply_overrides_to_args(&mut args, ov, req.encode_opts.is_none());
+                preflight_export_overrides(ov, &args).map_err(|e| ApiError::new(422, e))?;
             }
             if let Some(tm) = v.get("tone_map").filter(|tm| !tm.is_null()) {
                 let cfg = parse_tone_map_option(tm)?;
@@ -718,12 +727,16 @@ impl UiState {
                     "args": args,
                     "size": report["size"],
                     "hw_decode": report["hw_decode"],
+                    "stream_copy": args_copy_video(&args),
                 }));
             }
             crate::ffmpeg::transcode(&input, &output, &args)
                 .map_err(|e| ApiError::new(422, e))?;
             let size = std::fs::metadata(&output).ok().map(|m| m.len());
-            Ok(json!({"kind": "transcoded", "input": input, "output": output, "args": args, "size": size}))
+            Ok(json!({
+                "kind": "transcoded", "input": input, "output": output, "args": args, "size": size,
+                "stream_copy": args_copy_video(&args)
+            }))
         })();
         api_result(result)
     }
@@ -734,15 +747,15 @@ impl UiState {
     fn api_export_start(&self, body: &[u8]) -> Response {
         let result = (|| -> Result<Value, ApiError> {
             let v = parse_json_object(body)?;
-            if v.get("tone_map").is_some_and(|tm| !tm.is_null()) {
-                return Err(ApiError::bad_request(
-                    "tone_map is not supported for async export jobs; use /api/transcode",
-                ));
-            }
             let req = parse_transcode_request(&v)?;
+            let tone_map = match v.get("tone_map").filter(|tm| !tm.is_null()) {
+                Some(tm) => Some(parse_tone_map_option(tm)?),
+                None => None,
+            };
             let mut args = req.args.clone();
             if let Some(ov) = &req.overrides {
                 apply_overrides_to_args(&mut args, ov, req.encode_opts.is_none());
+                preflight_export_overrides(ov, &args).map_err(|e| ApiError::new(422, e))?;
             }
             let request = ExportRequest {
                 input: req.input.clone(),
@@ -751,6 +764,7 @@ impl UiState {
                 encode_opts: req.encode_opts.clone(),
                 explicit_encoder: req.explicit_encoder.clone(),
                 hw_decode: req.hw_decode.clone(),
+                tone_map,
             };
             let job = self.export_jobs.start(request);
             Ok(json!({
@@ -1560,6 +1574,177 @@ fn parse_tone_map_option(tm: &Value) -> Result<crate::ffmpeg::CpuToneMapOptions,
     })
 }
 
+static MEDIA_PROXY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Keep the scaled preview proxy cache bounded: at most 16 files / ~384 MiB,
+/// evicting the oldest cached proxy first.
+fn prune_proxy_cache(dir: &Path, keep: &Path) {
+    const MAX_FILES: usize = 16;
+    const MAX_TOTAL: u64 = 384 * 1024 * 1024;
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p == keep {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+        if !name.starts_with("proxy_") || name.ends_with(".tmp.mp4") {
+            continue;
+        }
+        if let Ok(m) = entry.metadata() {
+            if m.is_file() {
+                let modified = m.modified().unwrap_or(std::time::UNIX_EPOCH);
+                entries.push((modified, m.len(), p));
+            }
+        }
+    }
+    let keep_len = std::fs::metadata(keep).map(|m| m.len()).unwrap_or(0);
+    let mut total: u64 = keep_len + entries.iter().map(|(_, len, _)| *len).sum::<u64>();
+    let mut count = entries.len() + 1;
+    entries.sort_by_key(|(modified, _, _)| *modified);
+    for (_, len, p) in entries {
+        if count <= MAX_FILES && total <= MAX_TOTAL {
+            break;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total = total.saturating_sub(len);
+            count = count.saturating_sub(1);
+        }
+    }
+}
+
+/// Resolve (generating on first use) the cached scaled preview MP4 for `path`.
+/// Returns `Ok(None)` when the input has no video stream (audio is served as-is).
+fn media_proxy_resolve(path: &str, factor: f64) -> Result<Option<std::path::PathBuf>, (u16, String)> {
+    let probe = crate::ffmpeg::probe_json(path)
+        .map_err(|e| (422, format!("scaled media proxy requires ffprobe: {e}")))?;
+    let Some(video) = probe["streams"]
+        .as_array()
+        .and_then(|s| s.iter().find(|st| st["codec_type"] == "video"))
+    else {
+        return Ok(None);
+    };
+    let src_w = video["width"].as_u64().filter(|w| *w > 0).ok_or((422, "video stream has no width for scaled media proxy".to_string()))?;
+    let src_h = video["height"].as_u64().filter(|h| *h > 0).ok_or((422, "video stream has no height for scaled media proxy".to_string()))?;
+    let target_w = (((src_w as f64 * factor) / 2.0).floor() * 2.0).max(2.0) as u64;
+    let target_h = (((src_h as f64 * factor) / 2.0).floor() * 2.0).max(2.0) as u64;
+    let meta = std::fs::metadata(path).map_err(|e| (404, format!("cannot read {path}: {e}")))?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let key = format!("{path}|{}|{modified}|{factor:.9}", meta.len());
+    let hash = fnv1a64(key.as_bytes());
+    let dir = std::env::temp_dir().join("opensight_media_proxy");
+    std::fs::create_dir_all(&dir).map_err(|e| (500, format!("cannot create proxy cache: {e}")))?;
+    let out = dir.join(format!("proxy_{hash:016x}.mp4"));
+    let guard = match MEDIA_PROXY_LOCK.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if let Ok(m) = std::fs::metadata(&out) {
+        if m.is_file() && m.len() > 0 && m.len() <= MAX_MEDIA_BYTES {
+            prune_proxy_cache(&dir, &out);
+            drop(guard);
+            return Ok(Some(out));
+        }
+    }
+    let tmp = dir.join(format!("proxy_{hash:016x}_{}.tmp.mp4", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut cmd = std::process::Command::new(crate::ffmpeg::ffmpeg_bin());
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", path])
+        .args(["-map", "0:v:0", "-map", "0:a:0?"])
+        .args(["-vf", &format!("scale={target_w}:{target_h}")])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-pix_fmt", "yuv420p"])
+        .args(["-c:a", "aac", "-b:a", "96k", "-sn", "-dn", "-movflags", "+faststart"])
+        .arg(&tmp);
+    match cmd.output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err((422, format!("scaled media proxy failed: {}", String::from_utf8_lossy(&o.stderr).trim())));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err((422, format!("ffmpeg not runnable for scaled media proxy: {e}")));
+        }
+    }
+    let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        let _ = std::fs::remove_file(&tmp);
+        return Err((422, "scaled media proxy produced an empty file".into()));
+    }
+    if size > MAX_MEDIA_BYTES {
+        let _ = std::fs::remove_file(&tmp);
+        return Err((413, format!("scaled media proxy exceeds {MAX_MEDIA_BYTES} bytes")));
+    }
+    let _ = std::fs::remove_file(&out);
+    if let Err(e) = std::fs::rename(&tmp, &out) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err((500, format!("cannot store scaled media proxy: {e}")));
+    }
+    prune_proxy_cache(&dir, &out);
+    drop(guard);
+    Ok(Some(out))
+}
+
+fn serve_media_file(
+    path: &str,
+    content_type: &'static str,
+    total: u64,
+    range: Option<&str>,
+    proxy_scale: Option<f64>,
+) -> Response {
+    let add_headers = |mut resp: Response| -> Response {
+        if let Some(factor) = proxy_scale {
+            resp = resp.with_header("X-Media-Scale", format!("{factor:.3}"));
+            if factor < 1.0 {
+                resp = resp.with_header("X-Media-Proxy", "scaled");
+            }
+        }
+        resp
+    };
+    let Some(range_spec) = range.map(str::trim).filter(|r| !r.is_empty()) else {
+        return match std::fs::read(path) {
+            Ok(body) => add_headers(Response::new(200, content_type, body).with_header("Accept-Ranges", "bytes")),
+            Err(e) => Response::error(404, format!("cannot read {path}: {e}")),
+        };
+    };
+    let Some((start, end)) = parse_range(range_spec, total) else {
+        return Response::error(416, format!("range not satisfiable: {range_spec}"))
+            .with_header("Content-Range", format!("bytes */{total}"));
+    };
+    let len = (end - start + 1) as usize;
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return Response::error(404, format!("cannot read {path}: {e}")),
+    };
+    if let Err(e) = file.seek(SeekFrom::Start(start)) {
+        return Response::error(500, format!("cannot seek {path}: {e}"));
+    }
+    let mut body = vec![0u8; len];
+    if let Err(e) = file.read_exact(&mut body) {
+        return Response::error(500, format!("cannot read range from {path}: {e}"));
+    }
+    add_headers(
+        Response::new(206, content_type, body)
+            .with_header("Accept-Ranges", "bytes")
+            .with_header("Content-Range", format!("bytes {start}-{end}/{total}")),
+    )
+}
+
 fn api_result(result: Result<Value, ApiError>) -> Response {
     match result {
         Ok(v) => Response::json(200, v),
@@ -1659,6 +1844,9 @@ struct ExportOverrides {
     chroma_subsampling: Option<String>,
     alpha_channel: Option<bool>,
     duration_ms: Option<u64>,
+    scale: Option<String>,
+    audio_codec: Option<String>,
+    audio_bitrate: Option<String>,
 }
 
 struct ParsedTranscode {
@@ -1687,8 +1875,152 @@ fn alias_override_key(key: &str) -> &str {
         "chroma" | "chroma_format" | "video_chroma_subsampling" => "chroma_subsampling",
         "alpha" | "video_alpha_channel" => "alpha_channel",
         "duration" | "video_duration_ms" => "duration_ms",
+        "scale" | "video_scale" | "resize_scale" => "scale",
+        "audio_encoder" | "audio_codec" => "audio_codec",
+        "audio_rate" | "audio_bitrate" | "audio_bit_rate" => "audio_bitrate",
         other => other,
     }
+}
+
+/// Parse a decimal/percentage/fraction scale into a reduced rational (num, den)
+/// with `0 < num <= den`.
+fn parse_scale_fraction(raw: &str) -> Option<(u64, u64)> {
+    fn parse_decimal(s: &str) -> Option<(u64, u64)> {
+        let s = s.trim();
+        if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
+            return None;
+        }
+        let (int_part, frac_part) = match s.split_once('.') {
+            Some((a, b)) => (a, b),
+            None => (s, ""),
+        };
+        if int_part.is_empty() && frac_part.is_empty() {
+            return None;
+        }
+        if !int_part.bytes().all(|b| b.is_ascii_digit()) || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if frac_part.len() > 9 {
+            return None;
+        }
+        let int_v: u64 = if int_part.is_empty() { 0 } else { int_part.parse().ok()? };
+        let frac_v: u64 = if frac_part.is_empty() { 0 } else { frac_part.parse().ok()? };
+        let den = 10u64.checked_pow(frac_part.len() as u32)?;
+        let num = int_v.checked_mul(den)?.checked_add(frac_v)?;
+        Some((num, den))
+    }
+    fn reduce(a: u64, b: u64) -> Option<(u64, u64)> {
+        if a == 0 || b == 0 {
+            return None;
+        }
+        let (mut x, mut y) = (a, b);
+        while y != 0 {
+            let r = x % y;
+            x = y;
+            y = r;
+        }
+        let g = x.max(1);
+        Some((a / g, b / g))
+    }
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((a, b)) = s.split_once('/') {
+        let (a, b) = (a.trim(), b.trim());
+        if a.is_empty() || b.is_empty() {
+            return None;
+        }
+        let (num, den) = if a.contains('.') || b.contains('.') {
+            let (x, xd) = parse_decimal(a)?;
+            let (y, yd) = parse_decimal(b)?;
+            if y == 0 {
+                return None;
+            }
+            (x.checked_mul(yd)?, xd.checked_mul(y)?)
+        } else {
+            (a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)
+        };
+        let (n, d) = reduce(num, den)?;
+        if n > d {
+            return None;
+        }
+        return Some((n, d));
+    }
+    if let Some(p) = s.strip_suffix('%') {
+        let (num, den) = parse_decimal(p)?;
+        let (n, d) = reduce(num, den.checked_mul(100)?)?;
+        if n > d {
+            return None;
+        }
+        return Some((n, d));
+    }
+    let (num, den) = parse_decimal(s)?;
+    let (n, d) = reduce(num, den)?;
+    if n > d * 100 {
+        return None;
+    }
+    if n > d {
+        // Plain numbers above 1 are percentages, matching `/api/frame?scale=25`.
+        let (n2, d2) = reduce(n, d.checked_mul(100)?)?;
+        if n2 > d2 {
+            return None;
+        }
+        return Some((n2, d2));
+    }
+    Some((n, d))
+}
+
+fn validate_overrides_for_export(ov: &ExportOverrides) -> Result<(), String> {
+    if ov.container.as_deref() == Some("webm") {
+        if let Some(codec) = ov.codec.as_deref() {
+            if codec == "h264" || codec == "hevc" {
+                return Err(format!(
+                    "codec override '{codec}' cannot be muxed into WebM; choose codec vp9 or av1, or use container mp4/mkv/ts"
+                ));
+            }
+        }
+    }
+    if ov.audio_codec.as_deref() == Some("copy") && ov.audio_bitrate.is_some() {
+        return Err("audio_bitrate override cannot be used with audio_codec=copy; choose an audio encoder (aac, opus, mp3, flac, pcm_s16le, ac3) or remove audio_bitrate".into());
+    }
+    let derived = override_pixel_format(ov);
+    if ov.codec.as_deref() == Some("copy") {
+        if derived.is_some() || ov.bit_depth.is_some() || ov.chroma_subsampling.is_some() || ov.alpha_channel.is_some() {
+            return Err("pixel format, bit depth, chroma and alpha overrides cannot be applied with codec=copy; choose codec h264, hevc, av1 or vp9".into());
+        }
+    }
+    if let (Some(codec), Some(pix)) = (ov.codec.as_deref(), derived.as_deref()) {
+        let ten_bit = pix.contains("10le") || pix.contains("12le");
+        let alpha = pix.starts_with("yuva");
+        match codec {
+            "h264" if ten_bit || alpha => {
+                return Err(format!(
+                    "H.264 (libx264) cannot encode pixel format '{pix}': libx264 is 8-bit without alpha. For 10-bit choose codec hevc (libx265) or av1; for alpha choose codec vp9 with container webm; or set bit_depth to 8 / alpha_channel to false / use a supported chroma (4:2:0, 4:2:2, 4:4:4 8-bit)"
+                ));
+            }
+            "hevc" if alpha => {
+                return Err(format!(
+                    "HEVC (libx265) does not support pixel format '{pix}' with alpha; choose codec vp9 with container webm for alpha, or set alpha_channel to false"
+                ));
+            }
+            "av1" if alpha => {
+                return Err(format!(
+                    "AV1 (libsvtav1) does not support pixel format '{pix}' with alpha; choose codec vp9 with container webm for alpha, or set alpha_channel to false"
+                ));
+            }
+            "vp9" if ten_bit => {
+                return Err(format!(
+                    "VP9 10-bit pixel format '{pix}' requires a libvpx-vp9 high-bit-depth profile; choose codec hevc or av1 for 10-bit, or set bit_depth to 8"
+                ));
+            }
+            "vp9" if alpha && ov.container.as_deref().is_some_and(|c| c != "webm" && c != "mkv") => {
+                return Err("alpha VP9 (yuva420p) requires container webm or mkv; change the container override or disable alpha".into());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn valid_bitrate_text(s: &str) -> bool {
@@ -1821,6 +2153,43 @@ fn parse_override_field(key: &str, value: &Value) -> Result<Value, String> {
                 .ok_or("duration_ms override must be milliseconds between 1 and 86400000")?;
             Ok(json!(n))
         }
+        "scale" => {
+            if value.is_null() || value.as_str() == Some("") {
+                return Ok(Value::Null);
+            }
+            let parsed = match value {
+                Value::Number(n) => n.as_f64().filter(|f| f.is_finite()).and_then(|f| {
+                    let s = format!("{f}");
+                    parse_scale_fraction(&s)
+                }),
+                Value::String(s) => parse_scale_fraction(s),
+                _ => None,
+            };
+            let (num, den) = parsed.ok_or(
+                "scale override must be a fraction like 1/2, a decimal factor in (0, 1], or a percentage like 50%",
+            )?;
+            Ok(json!(format!("{num}/{den}")))
+        }
+        "audio_codec" => {
+            let s = value.as_str().ok_or("audio_codec override must be a string")?.trim().to_ascii_lowercase();
+            if s.is_empty() {
+                return Ok(Value::Null);
+            }
+            if !["aac", "opus", "mp3", "flac", "pcm_s16le", "pcm_s24le", "ac3", "copy"].contains(&s.as_str()) {
+                return Err("audio_codec override must be aac, opus, mp3, flac, pcm_s16le, pcm_s24le, ac3 or copy".into());
+            }
+            Ok(json!(s))
+        }
+        "audio_bitrate" => {
+            let s = value.as_str().ok_or("audio_bitrate override must be a string")?.trim();
+            if s.is_empty() {
+                return Ok(Value::Null);
+            }
+            if !valid_bitrate_text(s) {
+                return Err("audio_bitrate override must look like 128000, 128k or 1M".into());
+            }
+            Ok(json!(s))
+        }
         other => Err(format!("unknown export override field '{other}'")),
     }
 }
@@ -1843,6 +2212,9 @@ fn parse_overrides_map(o: &serde_json::Map<String, Value>) -> Result<ExportOverr
             "chroma_subsampling" => ov.chroma_subsampling = parsed.as_str().map(str::to_string),
             "alpha_channel" => ov.alpha_channel = parsed.as_bool(),
             "duration_ms" => ov.duration_ms = parsed.as_u64(),
+            "scale" => ov.scale = parsed.as_str().map(str::to_string),
+            "audio_codec" => ov.audio_codec = parsed.as_str().map(str::to_string),
+            "audio_bitrate" => ov.audio_bitrate = parsed.as_str().map(str::to_string),
             _ => {}
         }
     }
@@ -1935,6 +2307,82 @@ fn apply_overrides_to_args(args: &mut Vec<String>, ov: &ExportOverrides, include
             args.push(muxer.into());
         }
     }
+    if let Some(scale) = &ov.scale {
+        if let Some((num, den)) = parse_scale_fraction(scale) {
+            let factor = num as f64 / den as f64;
+            if factor < 1.0 {
+                args.push("-vf".into());
+                args.push(format!(
+                    "scale=trunc(iw*{factor:.6}/2)*2:trunc(ih*{factor:.6}/2)*2"
+                ));
+            }
+        }
+    }
+    if let Some(audio_codec) = &ov.audio_codec {
+        let encoder = match audio_codec.as_str() {
+            "opus" => "libopus",
+            "mp3" => "libmp3lame",
+            "aac" => "aac",
+            "flac" => "flac",
+            "pcm_s16le" => "pcm_s16le",
+            "pcm_s24le" => "pcm_s24le",
+            "ac3" => "ac3",
+            _ => "copy",
+        };
+        args.push("-c:a".into());
+        args.push(encoder.into());
+    }
+    if let Some(audio_bitrate) = &ov.audio_bitrate {
+        args.push("-b:a".into());
+        args.push(audio_bitrate.clone());
+    }
+}
+
+/// True when an argument list asks FFmpeg to stream-copy the video stream.
+fn args_copy_video(args: &[String]) -> bool {
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        if a == "-c" || a == "-c:v" || a == "-vcodec" || a == "-codec:v" {
+            if let Some(val) = iter.next() {
+                if val == "copy" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn preflight_export_overrides(ov: &ExportOverrides, args: &[String]) -> Result<(), String> {
+    validate_overrides_for_export(ov)?;
+    if args_copy_video(args) {
+        if override_pixel_format(ov).is_some() && ov.codec.is_none() {
+            return Err(
+                "pixel format / bit depth / chroma / alpha overrides cannot be applied to a stream-copied video track; choose a codec override (h264, hevc, av1 or vp9) or remove the pixel override".into(),
+            );
+        }
+        if ov.bitrate.is_some() && ov.codec.is_none() {
+            return Err(
+                "bitrate override needs a codec override when the video track is stream-copied; add codec h264/hevc/av1/vp9 or remove the bitrate".into(),
+            );
+        }
+        if ov.frame_rate.is_some() && ov.codec.is_none() {
+            return Err(
+                "frame_rate override needs a codec override when the video track is stream-copied; add codec h264/hevc/av1/vp9 or remove the frame_rate".into(),
+            );
+        }
+        if ov.scale.is_some() && ov.codec.is_none() {
+            return Err(
+                "scale override needs a codec override when the video track is stream-copied; add codec h264/hevc/av1/vp9 or remove the scale".into(),
+            );
+        }
+        if ov.audio_bitrate.is_some() && ov.audio_codec.is_none() {
+            return Err(
+                "audio_bitrate override needs an audio_codec override when audio is stream-copied; add audio_codec aac/opus/mp3/flac or remove the audio_bitrate".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn parse_hw_decode(v: Option<&Value>) -> Result<Option<String>, ApiError> {

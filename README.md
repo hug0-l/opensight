@@ -265,22 +265,35 @@ inspected at startup). `ui/index.html`, `ui/app.js` and `ui/style.css` are embed
 - **New Test Signal** (`File ▸ New Test Signal…`): Video/Audio/Duration sections with inline
   validation; native frame renderer plus FFmpeg encode to MP4/MOV, MPEG-TS or native PCM WAV.
   Overlays include frame counter, moving rectangle, noise, random rectangles, picture
-  properties, burned-in timecode text and a standards-compliant QR Code (byte mode, ECC L,
-  versions 1–9) carrying `OPENSIGHT <timecode>`.
+  properties, burned-in timecode text and a standards-compliant QR Code (byte mode, ECC
+  L/M/Q/H selectable, versions 1–40, UTF-8 ECI 26 for non-ASCII payloads) carrying
+  `OPENSIGHT <timecode> F<frame>` so every frame gets a distinct payload/matrix.
 - **Async export jobs** (`POST /api/export/start`, `GET /api/export/jobs`,
   `GET /api/export/status?id=`, `POST /api/export/cancel`, `POST /api/export/clear`):
   Export Progress polls real server-side job status/progress; Cancel kills the FFmpeg child
-  process and removes the partial output; Reveal opens the file location; Clear drops
-  finished jobs. The synchronous `POST /api/transcode` contract is unchanged.
+  process(es) and removes the partial output; Reveal opens the file location; Clear drops
+  finished jobs. Jobs support the CPU tone-map LUT pipeline (decoder and encoder children
+  both killed on cancel), hardware-encode/decode attempts with CPU fallback, and report
+  `stream_copy` / `hw_fallback_reason` / `tone_map`. The synchronous `POST /api/transcode`
+  contract is unchanged.
 - **Hardware preferences**: Display ▸ hardware decode/render toggles are sent on export
   requests as `hw_decode` (`-hwaccel auto|d3d11va|dxva2|vaapi|cuda|qsv`) and hardware encoder
   selection (`hwaccel`/`codec`/`prefer`), validated at runtime with CPU decode/encode fallback.
-  Decode scale and reduced-scale playback add `scale=1/N` to `/api/frame` URLs and requests.
+  Hardware VP9 is selected only for WebM/Matroska containers when a usable VP9 encoder
+  exists (otherwise CPU `libvpx-vp9` with an explicit fallback reason); hardware AV1 is
+  selected for WebM/Matroska when the codec override is `av1`; copy/stream-copy requests
+  never inject an encoder. Decode scale and reduced-scale playback add `scale=1/N` to
+  `/api/frame` URLs/requests and to `/api/media` playback URLs, which serves a cached
+  bounded H.264/AAC preview proxy (audio-only inputs unchanged).
 - **Session export overrides** (Inspector ▸ Edit ▸ Export Overrides): video codec, bitrate,
-  bit depth, chroma subsampling, alpha, duration, frame rate and container are stored in
-  `edits.export_overrides` via `POST /api/document/edit` and applied to export/transcode
-  arguments (`/api/transcode` and `/api/export/start` also accept an `overrides` object).
-  Probe values stay read-only; overrides are session-only and not written into media files.
+  bit depth, chroma subsampling, alpha, duration, frame rate, container, audio codec,
+  audio bitrate and video scale are stored in `edits.export_overrides` via
+  `POST /api/document/edit` and applied to export/transcode arguments (`/api/transcode`
+  and `/api/export/start` also accept an `overrides` object). Unsupported combinations
+  (e.g. H.264 with 10-bit/alpha, WebM with H.264/HEVC, copy with pixel overrides, audio
+  bitrate with audio copy) return HTTP 422 with guidance toward libx265/HEVC, AV1, VP9
+  WebM or removing the override. Probe values stay read-only; overrides are session-only
+  and do not modify the source media file.
 
 ### API
 

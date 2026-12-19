@@ -624,7 +624,7 @@
           <legend>Logging</legend>
           <label class="pref-row pref-check"><input type="checkbox" id="pref-log-transfer"><span>Log transfer and export activity in the status strip</span></label>
         </fieldset>
-        <p class="pref-note">Decode scale and reduced-scale playback downscale <code>/api/frame</code> extraction and current-frame previews via <code>scale=1/N</code>. Hardware toggles are sent with export/transcode requests (<code>hw_decode</code> and hardware encoder preference); FFmpeg falls back to CPU when the hardware path is unavailable.</p>
+        <p class="pref-note">Decode scale and reduced-scale playback downscale <code>/api/frame</code> previews (<code>scale=1/N</code>) and request a cached scaled playback proxy from <code>/api/media?scale=1/N</code> for the player (the browser falls back to the original media or a still frame if the proxy fails). Hardware toggles are sent with export/transcode requests (<code>hw_decode</code> and hardware encoder preference, including VP9/WebM and AV1 when a usable hardware encoder exists); FFmpeg falls back to CPU when the hardware path is unavailable and reports the reason.</p>
       </div>
 
       <div class="pref-panel" data-pref-panel="audio" id="pref-panel-audio" role="tabpanel" aria-labelledby="pref-tab-audio" hidden>
@@ -762,6 +762,14 @@
             </label>
             <label class="pref-col" for="signal-burnin"><span>Burn-in text (optional)</span>
               <input id="signal-burnin" type="text" maxlength="32" spellcheck="false" autocomplete="off" placeholder="OPENSIGHT">
+            </label>
+            <label class="pref-col pref-col-sm" for="signal-qr-ecc"><span>QR error correction</span>
+              <select id="signal-qr-ecc">
+                <option value="l" selected>L (~7%)</option>
+                <option value="m">M (~15%)</option>
+                <option value="q">Q (~25%)</option>
+                <option value="h">H (~30%)</option>
+              </select>
             </label>
           </div>
           <fieldset class="signal-overlays">

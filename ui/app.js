@@ -1048,6 +1048,7 @@
   }
 
   function savePreferencesFromDialog() {
+    const oldScaleKey = JSON.stringify(frameScaleSpec());
     const speed = Number($('pref-speed').value);
     const preset = $('pref-export-preset').value;
     const hwAvailable = !!(view.hwaccel && hwaccelSummary(view.hwaccel).available);
@@ -1079,7 +1080,11 @@
     renderOverlays();
     syncExportForm(true);
     updateTransportState();
-    if (view.doc && view.media && view.media.kind === 'frame') renderStage();
+    const newScaleKey = JSON.stringify(frameScaleSpec());
+    if (view.doc && oldScaleKey !== newScaleKey && view.media && ['video', 'audio', 'frame', 'image'].includes(view.media.kind)) {
+      // Decode scale affects /api/media scaled playback URLs and /api/frame previews.
+      renderStage();
+    }
     setStatus(`Preferences saved — loop ${view.prefs.loop ? 'on' : 'off'}, speed ${view.prefs.speed}×, preset ${view.prefs.exportPreset}, watch ${view.prefs.watchGrowing ? 'on' : 'off'}`, 'ok');
   }
 
@@ -1642,7 +1647,7 @@
     }
     if (kind === 'export_overrides') {
       const value = {};
-      for (const key of ['codec', 'bit_depth', 'chroma_subsampling', 'alpha_channel', 'container']) {
+      for (const key of ['codec', 'bit_depth', 'chroma_subsampling', 'alpha_channel', 'container', 'audio_codec']) {
         const input = panel.querySelector(`[data-doc-field="${key}"]`);
         const raw = input ? String(input.value).trim() : '';
         if (raw === '') value[key] = null;
@@ -1657,6 +1662,20 @@
         return;
       }
       value.bitrate = bitrateRaw || null;
+      const audioBitrateInput = panel.querySelector('[data-doc-field="audio_bitrate"]');
+      const audioBitrateRaw = audioBitrateInput ? String(audioBitrateInput.value).trim() : '';
+      if (audioBitrateRaw && !/^\d+(\.\d+)?[kKmMgG]?$/.test(audioBitrateRaw)) {
+        setStatus('Audio bitrate override must look like 128000, 128k or 1M.', 'error');
+        return;
+      }
+      value.audio_bitrate = audioBitrateRaw || null;
+      const scaleInput = panel.querySelector('[data-doc-field="scale"]');
+      const scaleRaw = scaleInput ? String(scaleInput.value).trim() : '';
+      if (scaleRaw && parseScaleFactor(scaleRaw) === null) {
+        setStatus('Scale override must be a fraction like 1/2, a decimal factor in (0, 1] or a percentage like 50%.', 'error');
+        return;
+      }
+      value.scale = scaleRaw || null;
       const fpsInput = panel.querySelector('[data-doc-field="frame_rate"]');
       const fpsRaw = fpsInput ? String(fpsInput.value).trim() : '';
       if (fpsRaw === '') value.frame_rate = null;
@@ -1904,6 +1923,7 @@
       ['chroma_subsampling', 'Export chroma subsampling', [['', '(probe / no override)'], ['4:2:0', '4:2:0'], ['4:2:2', '4:2:2'], ['4:4:4', '4:4:4']], ov.chroma_subsampling || ''],
       ['alpha_channel', 'Export alpha channel', [['', '(probe / no override)'], ['false', 'Disabled'], ['true', 'Enabled']], typeof ov.alpha_channel === 'boolean' ? String(ov.alpha_channel) : ''],
       ['container', 'Export container override', [['', '(from output extension)'], ['mp4', 'MP4'], ['mov', 'MOV'], ['m4v', 'M4V'], ['mkv', 'Matroska MKV'], ['ts', 'MPEG-TS'], ['m2ts', 'M2TS'], ['webm', 'WebM']], ov.container || ''],
+      ['audio_codec', 'Export audio codec override', [['', '(preset / no override)'], ['aac', 'AAC'], ['opus', 'Opus (libopus)'], ['mp3', 'MP3 (libmp3lame)'], ['flac', 'FLAC'], ['pcm_s16le', 'PCM 16-bit'], ['pcm_s24le', 'PCM 24-bit'], ['ac3', 'AC-3'], ['copy', 'Copy']], ov.audio_codec || ''],
     ];
     for (const [key, label, options, value] of ovSelects) {
       const select = selectField(label, options, value);
@@ -1927,7 +1947,13 @@
     durInput.max = '86400';
     durInput.step = '0.001';
     durInput.dataset.docField = 'duration_s';
-    ovPanel.fields.append(bitrateInput, fpsInput, durInput,
+    const audioBitrateInput = textField(ov.audio_bitrate || '', 'Export audio bitrate (e.g. 128k, 192k)', 'e.g. 128k');
+    audioBitrateInput.dataset.docField = 'audio_bitrate';
+    audioBitrateInput.maxLength = 16;
+    const scaleInput = textField(ov.scale || '', 'Export video scale override (e.g. 1/2, 50%, 0.5)', 'e.g. 1/2');
+    scaleInput.dataset.docField = 'scale';
+    scaleInput.maxLength = 16;
+    ovPanel.fields.append(bitrateInput, fpsInput, durInput, audioBitrateInput, scaleInput,
       applyButton('export_overrides', 'Apply Export Overrides', 'Apply session export overrides via /api/document/edit'),
       applyButton('export_overrides_clear', 'Clear Overrides', 'Clear all session export overrides'));
     section.body.append(ovPanel.panel);
@@ -2562,7 +2588,9 @@
   }
 
   function mediaUrl(path) {
-    return `/api/media?path=${encodeURIComponent(path)}`;
+    const base = `/api/media?path=${encodeURIComponent(path)}`;
+    const scale = frameScaleSpec();
+    return scale ? `${base}&scale=${scale.text}` : base;
   }
 
   function frameScaleSpec() {
@@ -2719,11 +2747,13 @@
     host.dataset.kind = kind;
     const inner = $('stage-screen-inner');
     if (inner) inner.hidden = true;
-    view.mediaKey = `${path}|${doc.format || ''}|${doc.kind || ''}`;
+    const scaleKey = frameScaleSpec() ? frameScaleSpec().text : '1/1';
+    view.mediaKey = `${path}|${doc.format || ''}|${doc.kind || ''}|${scaleKey}`;
     view.mediaMeta = { width: 0, height: 0, duration: 0, ready: false };
     teardownAudioGraph();
 
     const wireMedia = (element, mediaKind) => {
+      let scaleRetried = false;
       view.media = { key: view.mediaKey, kind: mediaKind, element };
       element.className = mediaKind === 'video' ? 'stage-video' : 'stage-audio';
       if (mediaKind === 'audio') {
@@ -2759,6 +2789,14 @@
         requestDraw();
       });
       element.addEventListener('error', () => {
+        // If the scaled preview proxy fails (e.g. FFmpeg unavailable), retry once
+        // with the original media before falling back to a still frame.
+        if (!scaleRetried && frameScaleSpec() && String(element.src || '').includes('scale=')) {
+          scaleRetried = true;
+          element.src = `/api/media?path=${encodeURIComponent(path)}`;
+          try { element.load(); } catch (_) { /* ignore */ }
+          return;
+        }
         if (mediaKind === 'video') {
           const at = Number.isFinite(Number(element.currentTime)) && Number(element.currentTime) > 0 ? Number(element.currentTime) : 0;
           showFrameFallback(doc, at, 'Container not playable in this browser — showing an FFmpeg frame via /api/frame.');
@@ -2881,7 +2919,7 @@
       if (inner) inner.hidden = false;
       return;
     }
-    const key = `${doc.path}|${doc.format || ''}|${doc.kind || ''}`;
+    const key = `${doc.path}|${doc.format || ''}|${doc.kind || ''}|${frameScaleSpec() ? frameScaleSpec().text : '1/1'}`;
     if (view.mediaKey === key && view.media) {
       if (inner) inner.hidden = true;
       if (host) host.hidden = false;
@@ -3448,6 +3486,82 @@
     return base;
   }
 
+  function parseScaleFactor(raw) {
+    const s = String(raw === null || raw === undefined ? '' : raw).trim();
+    if (!s) return null;
+    if (s.includes('/')) {
+      const [a, b] = s.split('/').map((p) => Number(p.trim()));
+      if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0 || a > b) return null;
+      return a / b;
+    }
+    if (s.endsWith('%')) {
+      const n = Number(s.slice(0, -1).trim());
+      if (!Number.isFinite(n) || n <= 0 || n > 100) return null;
+      return n / 100;
+    }
+    const n = Number(s);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    if (n <= 1) return n;
+    if (n <= 100) return n / 100;
+    return null;
+  }
+
+  function overrideAudioEncoder(codec) {
+    return {
+      aac: 'aac',
+      opus: 'libopus',
+      mp3: 'libmp3lame',
+      flac: 'flac',
+      pcm_s16le: 'pcm_s16le',
+      pcm_s24le: 'pcm_s24le',
+      ac3: 'ac3',
+      copy: 'copy',
+    }[codec] || null;
+  }
+
+  function overrideCompatibilityError(ov, preset) {
+    if (!ov || typeof ov !== 'object') return null;
+    if (ov.container === 'webm' && (ov.codec === 'h264' || ov.codec === 'hevc')) {
+      return `codec override '${ov.codec}' cannot be muxed into WebM; choose codec vp9 or av1, or use container mp4/mkv/ts.`;
+    }
+    if (ov.audio_codec === 'copy' && typeof ov.audio_bitrate === 'string' && ov.audio_bitrate) {
+      return 'audio bitrate override cannot be used with audio codec copy; choose an audio encoder (aac, opus, mp3, flac, pcm) or remove the bitrate.';
+    }
+    const derived = overridePixelFormat(ov);
+    if (ov.codec === 'copy' && (derived || isFiniteNumber(ov.bit_depth) || ov.chroma_subsampling || typeof ov.alpha_channel === 'boolean')) {
+      return 'pixel format / bit depth / chroma / alpha overrides cannot be applied with codec=copy; choose codec h264, hevc, av1 or vp9.';
+    }
+    if (!ov.codec && preset === 'copy' && derived) {
+      return 'pixel format / bit depth / chroma / alpha overrides cannot be applied to a stream-copied video track; choose a codec override (h264, hevc, av1 or vp9) or remove the pixel override.';
+    }
+    if (!ov.codec && preset === 'copy' && typeof ov.audio_bitrate === 'string' && ov.audio_bitrate && !ov.audio_codec) {
+      return 'audio bitrate override needs an audio codec override when exporting with the copy preset.';
+    }
+    if (preset === 'copy' && !ov.codec && (isFiniteNumber(ov.frame_rate) || (typeof ov.scale === 'string' && ov.scale))) {
+      return 'frame rate / scale overrides need a codec override or an encoding preset when video is stream-copied.';
+    }
+    if (ov.codec && derived) {
+      const tenBit = derived.includes('10le') || derived.includes('12le');
+      const alpha = derived.startsWith('yuva');
+      if (ov.codec === 'h264' && (tenBit || alpha)) {
+        return `H.264 (libx264) cannot encode pixel format '${derived}': libx264 is 8-bit without alpha. For 10-bit choose codec hevc or av1; for alpha choose codec vp9 with container webm; or set bit depth 8 / alpha off.`;
+      }
+      if (ov.codec === 'hevc' && alpha) {
+        return `HEVC (libx265) does not support pixel format '${derived}' with alpha; choose codec vp9 with container webm for alpha, or turn alpha off.`;
+      }
+      if (ov.codec === 'av1' && alpha) {
+        return `AV1 (libsvtav1) does not support pixel format '${derived}' with alpha; choose codec vp9 with container webm for alpha, or turn alpha off.`;
+      }
+      if (ov.codec === 'vp9' && tenBit) {
+        return `VP9 10-bit pixel format '${derived}' requires a high-bit-depth libvpx-vp9 profile; choose codec hevc or av1 for 10-bit, or set bit depth to 8.`;
+      }
+      if (ov.codec === 'vp9' && alpha && ov.container && ov.container !== 'webm' && ov.container !== 'mkv') {
+        return 'alpha VP9 (yuva420p) requires container webm or mkv; change the container override or turn alpha off.';
+      }
+    }
+    return null;
+  }
+
   function stripCpuVideoEncodeArgs(args) {
     const dropWithValue = new Set(['-c:v', '-vcodec', '-codec:v', '-preset', '-crf', '-b:v', '-maxrate', '-bufsize', '-tune', '-profile:v']);
     const out = [];
@@ -3538,6 +3652,19 @@
       const muxer = overrideMuxer(ov.container);
       if (muxer) args.push('-f', muxer);
     }
+    if (typeof ov.scale === 'string' && ov.scale.trim()) {
+      const factor = parseScaleFactor(ov.scale);
+      if (factor !== null && factor < 1) {
+        args.push('-vf', `scale=trunc(iw*${factor}/2)*2:trunc(ih*${factor}/2)*2`);
+      }
+    }
+    if (typeof ov.audio_codec === 'string' && ov.audio_codec) {
+      const enc = overrideAudioEncoder(ov.audio_codec);
+      if (enc) args.push('-c:a', enc);
+    }
+    if (typeof ov.audio_bitrate === 'string' && ov.audio_bitrate) {
+      args.push('-b:a', ov.audio_bitrate);
+    }
     return args;
   }
 
@@ -3603,6 +3730,8 @@
     if (output.toLowerCase() === input.toLowerCase()) {
       return { ok: false, error: 'Output path must differ from the input file.' };
     }
+    const compat = overrideCompatibilityError(currentOverrides(), preset);
+    if (compat) return { ok: false, error: compat };
     const startRes = readOptionalSeconds('export-start');
     if (startRes.error) return { ok: false, error: startRes.error };
     const endRes = readOptionalSeconds('export-end');
@@ -3633,6 +3762,9 @@
     if (typeof ov.chroma_subsampling === 'string' && ov.chroma_subsampling) ovBits.push(`chroma ${ov.chroma_subsampling}`);
     if (ov.alpha_channel === true) ovBits.push('alpha');
     if (isFiniteNumber(ov.duration_ms)) ovBits.push(`duration ${formatDuration(ov.duration_ms)}`);
+    if (typeof ov.scale === 'string' && ov.scale) ovBits.push(`scale ${ov.scale}`);
+    if (typeof ov.audio_codec === 'string' && ov.audio_codec) ovBits.push(`audio codec ${ov.audio_codec}`);
+    if (typeof ov.audio_bitrate === 'string' && ov.audio_bitrate) ovBits.push(`audio bitrate ${ov.audio_bitrate}`);
     const ovSuffix = ovBits.length ? ` · session overrides: ${ovBits.join(', ')}` : '';
     const video = doc
       ? `${vc ? `${vc} track(s)${vcodec ? ` · ${vcodec}` : ''} → ${exportPresetCodecText(preset)}` : 'No Video'}${ovSuffix}`
@@ -3742,7 +3874,12 @@
         const pct = hasProgress ? ` · ${Math.round(clamp01(job.progress) * 100)}%` : '';
         msg.textContent = job.cancelRequested ? 'Cancelling — stopping ffmpeg and removing partial output…' : `ffmpeg ${job.args.join(' ')}${pct}`;
       } else if (job.status === 'ok') {
-        msg.textContent = isFiniteNumber(job.size) ? `Saved ${formatBytes(job.size)} (${job.size} bytes)` : 'Saved (size unavailable)';
+        const bits = [isFiniteNumber(job.size) ? `Saved ${formatBytes(job.size)} (${job.size} bytes)` : 'Saved (size unavailable)'];
+        if (job.streamCopy) bits.push('stream copy (no re-encode)');
+        else if (job.encoder) bits.push(`encoder ${job.encoder}${job.hardware ? ' (hardware)' : ' (cpu)'}`);
+        if (job.toneMap && isFiniteNumber(job.toneMap.frames)) bits.push(`tone-map ${job.toneMap.frames} frame(s) (cpu-lut)`);
+        if (job.hwFallbackReason) bits.push(`fallback: ${job.hwFallbackReason}`);
+        msg.textContent = bits.join(' · ');
       } else {
         msg.textContent = job.error || (job.status === 'cancelled' ? 'Cancelled' : 'Export failed');
       }
@@ -3845,20 +3982,20 @@
   function buildAsyncExportRequest(pending) {
     const request = { input: pending.input, output: pending.output, args: pending.args.slice() };
     const ov = currentOverrides();
-    if (view.prefs.hwDecode) request.hw_decode = 'auto';
-    const hwInfo = view.hwaccel ? hwaccelSummary(view.hwaccel) : { available: false };
-    const overrideCodec = typeof ov.codec === 'string' && ['h264', 'hevc', 'av1'].includes(ov.codec) ? ov.codec : null;
-    const presetCodec = pending.preset === 'mp4-h264-aac' ? 'h264' : null;
     const hasOverrideCodec = typeof ov.codec === 'string' && !!ov.codec;
+    const copyPreset = pending.preset === 'copy' && !hasOverrideCodec;
+    if (view.prefs.hwDecode && !copyPreset) request.hw_decode = 'auto';
+    const hwInfo = view.hwaccel ? hwaccelSummary(view.hwaccel) : { available: false };
+    const overrideCodec = typeof ov.codec === 'string' && ['h264', 'hevc', 'av1', 'vp9'].includes(ov.codec) ? ov.codec : null;
+    const presetCodec = pending.preset === 'mp4-h264-aac' ? 'h264' : pending.preset === 'webm-vp9-opus' ? 'vp9' : null;
     const hwCodec = overrideCodec || (presetCodec && !hasOverrideCodec ? presetCodec : null);
-    if (view.prefs.hwRender && hwInfo.available && hwCodec) {
+    if (view.prefs.hwRender && hwInfo.available && hwCodec && !copyPreset) {
       request.args = stripCpuVideoEncodeArgs(request.args);
       request.hwaccel = 'auto';
       request.codec = hwCodec;
       request.prefer = 'auto';
-      request.hw_decode = view.prefs.hwDecode ? 'auto' : undefined;
+      if (view.prefs.hwDecode) request.hw_decode = 'auto';
       if (typeof ov.bitrate === 'string' && ov.bitrate) request.bitrate = ov.bitrate;
-      if (!request.hw_decode) delete request.hw_decode;
     }
     if (!view.prefs.hwDecode) delete request.hw_decode;
     return request;
@@ -3875,8 +4012,15 @@
       job.progress = 1;
       if (serverJob && typeof serverJob.encoder === 'string') job.encoder = serverJob.encoder;
       if (serverJob && typeof serverJob.hardware === 'boolean') job.hardware = serverJob.hardware;
+      if (serverJob && typeof serverJob.stream_copy === 'boolean') job.streamCopy = serverJob.stream_copy;
+      if (serverJob && typeof serverJob.hw_fallback_reason === 'string') job.hwFallbackReason = serverJob.hw_fallback_reason;
+      if (serverJob && serverJob.tone_map && typeof serverJob.tone_map === 'object') job.toneMap = serverJob.tone_map;
       setConnection('online', 'API online');
-      const extra = job.encoder ? ` · encoder ${job.encoder}${job.hardware ? ' (hardware)' : ' (cpu)'}` : '';
+      let extra = '';
+      if (job.streamCopy) extra += ' · stream copy (no re-encode)';
+      else if (job.encoder) extra += ` · encoder ${job.encoder}${job.hardware ? ' (hardware)' : ' (cpu)'}`;
+      if (job.toneMap && isFiniteNumber(job.toneMap.frames)) extra += ` · tone-map ${job.toneMap.frames} frame(s) (cpu-lut)`;
+      if (job.hwFallbackReason) extra += ` · fallback: ${job.hwFallbackReason}`;
       setStatus(`Export #${job.id} complete → ${job.output}${job.size !== null ? ` (${formatBytes(job.size)})` : ''}${extra}`, 'ok');
       logTransfer(`done #${job.id}${job.serverId ? ` server #${job.serverId}` : ''} ${job.output}${job.size !== null ? ` (${job.size} bytes)` : ''}${extra}`);
     } else if (job.status === 'cancelled') {
@@ -3908,6 +4052,9 @@
       if (isFiniteNumber(st.progress)) job.progress = st.progress;
       if (typeof st.encoder === 'string') job.encoder = st.encoder;
       if (typeof st.hardware === 'boolean') job.hardware = st.hardware;
+      if (typeof st.stream_copy === 'boolean') job.streamCopy = st.stream_copy;
+      if (typeof st.hw_fallback_reason === 'string') job.hwFallbackReason = st.hw_fallback_reason;
+      if (st.tone_map && typeof st.tone_map === 'object') job.toneMap = st.tone_map;
       if (st.hw_decode) job.hwDecode = st.hw_decode;
       if (st.status && st.status !== 'running') {
         job.status = st.status;
@@ -3942,6 +4089,7 @@
       id, preset, input, output, args: request.args,
       status: 'running', progress: null, size: null, error: '', cancelRequested: false,
       startedAt: Date.now(), serverId: null, encoder: null, hardware: null, hwDecode: null,
+      streamCopy: false, hwFallbackReason: null, toneMap: null,
     };
     view.exportJobs.unshift(job);
     refreshExportBusy();
@@ -5816,6 +5964,7 @@
         matte: $('signal-matte') ? $('signal-matte').value : '',
         overlays,
         burn_in: $('signal-burnin') ? $('signal-burnin').value.trim() : '',
+        qr_ecc: $('signal-qr-ecc') ? $('signal-qr-ecc').value : 'l',
       },
       audio: {
         include: $('signal-audio-include') ? $('signal-audio-include').checked : false,
@@ -5865,6 +6014,7 @@
     if ((v.burn_in || '').length > 32) errors.push('Burn-in text must be 32 characters or fewer.');
     if (Array.from(v.burn_in || '').some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) > 126)) errors.push('Burn-in text must contain printable ASCII characters.');
     if ((v.overlays || []).some((o) => !SIGNAL_OVERLAYS.includes(o))) errors.push('Overlays contain an unknown entry.');
+    if (!['l', 'm', 'q', 'h'].includes(String(v.qr_ecc || '').toLowerCase())) errors.push('QR error correction must be L, M, Q or H.');
     const a = spec.audio;
     if (!SIGNAL_RATES.includes(a.sample_rate)) errors.push('Audio sample rate is not supported.');
     if (!SIGNAL_AUDIO_FORMATS.includes(a.format)) errors.push('Audio format must be pcm_s16le, pcm_s24le or pcm_f32le.');
@@ -5925,7 +6075,7 @@
       box.textContent = `${result.errors[0]}${result.errors.length > 1 ? ` (+${result.errors.length - 1} more)` : ''}`;
       box.classList.add('is-error');
     } else {
-      box.textContent = `${result.totalFrames} frame(s) · ${result.totalSeconds.toFixed(3)} s · ${spec.video.width}×${spec.video.height} ${spec.video.pixel_format} ${spec.video.frame_rate.toFixed(3)} fps · ${result.container.toUpperCase()}${spec.audio.include ? ` · audio ${spec.audio.sample_rate} Hz ${spec.audio.format} ${spec.audio.channels}ch ${spec.audio.content}` : ' · no audio'} · ${spec.video.overlays.length} overlay(s)`;
+      box.textContent = `${result.totalFrames} frame(s) · ${result.totalSeconds.toFixed(3)} s · ${spec.video.width}×${spec.video.height} ${spec.video.pixel_format} ${spec.video.frame_rate.toFixed(3)} fps · ${result.container.toUpperCase()}${spec.audio.include ? ` · audio ${spec.audio.sample_rate} Hz ${spec.audio.format} ${spec.audio.channels}ch ${spec.audio.content}` : ' · no audio'} · ${spec.video.overlays.length} overlay(s)${spec.video.overlays.includes('qr') ? ` · QR ECC ${String(spec.video.qr_ecc || 'l').toUpperCase()}` : ''}`;
       box.classList.add('is-ok');
     }
     if (ok) ok.disabled = busy || result.errors.length > 0;

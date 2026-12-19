@@ -236,10 +236,10 @@ impl EncodeOptions {
                 Value::String(s) if s.eq_ignore_ascii_case("mpeg2") || s.eq_ignore_ascii_case("mpeg2video") || s.eq_ignore_ascii_case("copy") => {
                     opts.codec = None;
                 }
-                Value::String(s) if CODECS.contains(&s.to_ascii_lowercase().as_str()) => {
+                Value::String(s) if CODECS.contains(&s.to_ascii_lowercase().as_str()) || s.eq_ignore_ascii_case("vp9") => {
                     opts.codec = Some(s.to_ascii_lowercase());
                 }
-                _ => return Err("codec must be mpeg2, copy, h264, hevc or av1".into()),
+                _ => return Err("codec must be mpeg2, copy, h264, hevc, av1 or vp9".into()),
             }
         }
         if let Some(v) = o.get("prefer") {
@@ -409,6 +409,55 @@ fn select_explicit_encoder(codec: &str, name: &str) -> Result<Option<(String, bo
         return Ok(Some((n.to_string(), true, vendor.to_string())));
     }
     Ok(None)
+}
+
+/// Hardware VP9 encoder candidates (WebM/Matroska container only).
+pub fn vp9_encoder_candidates() -> Vec<&'static str> {
+    vec!["vp9_qsv", "vp9_vaapi"]
+}
+
+/// Resolve a usable hardware VP9 encoder for a WebM/Matroska encode according to
+/// `opts` (explicit encoder or vendor preference order, `prefer=cpu` disables).
+/// Unlike [`resolve_encoder`], `"vp9"` is not part of the general [`CODECS`]
+/// table because the CPU fallback (`libvpx-vp9`) is handled by the FFmpeg layer.
+pub fn resolve_webm_hw_encoder(opts: &EncodeOptions) -> Option<(String, String)> {
+    if let Some(explicit) = &opts.encoder {
+        let name = explicit.trim();
+        if name.starts_with("vp9_") && vp9_encoder_candidates().contains(&name) {
+            let listed = parse_encoders();
+            if listed.iter().any(|l| l == name) && probe_encoder(name) {
+                return Some((name.to_string(), encoder_vendor(name).to_string()));
+            }
+        }
+        return None;
+    }
+    let tokens: Vec<&str> = opts.prefer.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    if tokens.iter().all(|t| *t == "cpu") {
+        return None;
+    }
+    let listed = parse_encoders();
+    let mut order: Vec<&'static str> = Vec::new();
+    for token in &tokens {
+        if *token == "auto" {
+            for cand in vp9_encoder_candidates() {
+                if !order.contains(&cand) {
+                    order.push(cand);
+                }
+            }
+        } else if *token != "cpu" {
+            for cand in vp9_encoder_candidates() {
+                if encoder_vendor(cand) == *token && !order.contains(&cand) {
+                    order.push(cand);
+                }
+            }
+        }
+    }
+    for cand in order {
+        if listed.iter().any(|l| l == cand) && probe_encoder(cand) {
+            return Some((cand.to_string(), encoder_vendor(cand).to_string()));
+        }
+    }
+    None
 }
 
 /// Resolve the encoder for `codec` under `opts`, actively probing hardware as needed.

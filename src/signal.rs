@@ -91,6 +91,7 @@ struct VideoSpec {
     matte: [u8; 3],
     overlays: Vec<String>,
     burn_in: String,
+    qr_ecc: crate::qr::QrEcc,
 }
 
 #[derive(Debug, Clone)]
@@ -314,6 +315,9 @@ fn parse_spec(spec: &Value) -> Result<TestSignalSpec, SignalError> {
     if burn_in.chars().any(|c| !c.is_ascii() || c.is_ascii_control()) {
         return Err(inv("video.burn_in must contain printable ASCII characters"));
     }
+    let qr_ecc_raw = get_str(vobj, "qr_ecc", "l")?;
+    let qr_ecc = crate::qr::QrEcc::parse(&qr_ecc_raw)
+        .ok_or_else(|| inv("video.qr_ecc must be l, m, q or h"))?;
 
     // -------- audio --------
     let aobj = match root.get("audio") {
@@ -404,6 +408,7 @@ fn parse_spec(spec: &Value) -> Result<TestSignalSpec, SignalError> {
             matte,
             overlays,
             burn_in,
+            qr_ecc,
         },
         audio: AudioSpec {
             include,
@@ -830,10 +835,11 @@ fn render_frame(buf: &mut [u8], spec: &TestSignalSpec, frame_index: u64) {
         }
     }
     if has("qr") {
-        // Standards-compliant QR (byte mode, ECC L) carrying the signal identity
-        // and the burned-in timecode of this frame.
-        let payload = format!("OPENSIGHT {tc}");
-        if let Ok(qr) = crate::qr::encode_qr(&payload) {
+        // Standards-compliant QR (byte mode, ECC level from the dialog) carrying
+        // the signal identity, burned-in timecode and frame counter, so every
+        // frame gets its own payload/matrix.
+        let payload = format!("OPENSIGHT {tc} F{frame_index:06}");
+        if let Ok(qr) = crate::qr::encode_qr_options(&payload, v.qr_ecc, None, None, Some(false)) {
             let quiet = 4usize; // quiet zone in modules (ISO/IEC 18004)
             let span = qr.size + quiet * 2;
             let max_w = (w / 3).max(span) as i64;
@@ -1068,6 +1074,7 @@ pub fn generate(spec_value: &Value) -> Result<Value, SignalError> {
             "matte": format!("#{:02x}{:02x}{:02x}", v.matte[0], v.matte[1], v.matte[2]),
             "overlays": overlays,
             "burn_in": v.burn_in,
+            "qr_ecc": v.qr_ecc.as_str(),
             "codec": "libx264",
         },
         "audio": if spec.audio.include {
@@ -1157,40 +1164,65 @@ mod tests {
         spec_value["video"]["base_pattern"] = json!("solid");
         spec_value["video"]["overlays"] = json!(["qr"]);
         let spec = parse_spec(&spec_value).unwrap();
+        let assert_layout = |frame: &[u8], w: usize, qr: &crate::qr::QrCode| {
+            let span = qr.size + 8;
+            let max_w = (w / 3).max(span) as i64;
+            let max_h = (w / 2).max(span) as i64;
+            let module_px = (max_w / span as i64).min(max_h / span as i64).max(1);
+            let total = span as i64 * module_px;
+            let margin = 2i64;
+            let x0 = (w as i64 - total - margin).max(0);
+            let y0 = margin.min(w as i64 - total).max(0);
+            let pixel = |x: i64, y: i64| {
+                let p = (y as usize * w + x as usize) * 3;
+                [frame[p], frame[p + 1], frame[p + 2]]
+            };
+            for qy in 0..4 {
+                for qx in 0..4 {
+                    assert_eq!(pixel(x0 + qx * module_px, y0 + qy * module_px), [255, 255, 255], "quiet zone");
+                }
+            }
+            for my in 0..qr.size {
+                for mx in 0..qr.size {
+                    let expected = if qr.is_dark(mx, my) { [0u8, 0, 0] } else { [255u8, 255, 255] };
+                    let px = x0 + (4 + mx as i64) * module_px;
+                    let py = y0 + (4 + my as i64) * module_px;
+                    assert_eq!(pixel(px, py), expected, "QR module ({mx},{my})");
+                }
+            }
+            // Finder corner module of the symbol is dark.
+            assert_eq!(pixel(x0 + 4 * module_px, y0 + 4 * module_px), [0, 0, 0]);
+        };
+        let payload0 = format!("OPENSIGHT {} F{:06}", format_tc(0, 25.0), 0);
+        let qr0 = crate::qr::encode_qr_options(&payload0, crate::qr::QrEcc::L, None, None, Some(false)).unwrap();
+        assert!(qr0.version >= 2 && qr0.version <= 9);
         let mut frame = vec![0u8; 330 * 330 * 3];
         render_frame(&mut frame, &spec, 0);
-        // Independent reference matrix for "OPENSIGHT 00:00:00:00" (version 2-L, mask 2).
-        let qr = crate::qr::encode_qr("OPENSIGHT 00:00:00:00").unwrap();
-        assert_eq!((qr.version, qr.mask, qr.size), (2, 2, 25));
-        // Layout used by render_frame for 330x330: span 33 modules, 3 px/module, margin 2.
-        let module_px = 3i64;
-        let x0 = 330 - 33 * module_px - 2;
-        let y0 = 2i64;
-        let pixel = |x: i64, y: i64| {
-            let p = (y as usize * 330 + x as usize) * 3;
-            [frame[p], frame[p + 1], frame[p + 2]]
-        };
-        // Quiet zone (4 modules) is white.
-        for qy in 0..4 {
-            for qx in 0..4 {
-                assert_eq!(pixel(x0 + qx * module_px, y0 + qy * module_px), [255, 255, 255]);
-            }
-        }
-        // Every dark module renders black, every light module white.
-        for my in 0..qr.size {
-            for mx in 0..qr.size {
-                let expected = if qr.is_dark(mx, my) { [0u8, 0, 0] } else { [255u8, 255, 255] };
-                let px = x0 + (4 + mx as i64) * module_px;
-                let py = y0 + (4 + my as i64) * module_px;
-                assert_eq!(pixel(px, py), expected, "QR module ({mx},{my})");
-            }
-        }
-        // Finder corner module of the symbol is dark.
-        assert_eq!(pixel(x0 + 4 * module_px, y0 + 4 * module_px), [0, 0, 0]);
-        // Timecode changes the QR content (frame 25 -> next second).
+        assert_layout(&frame, 330, &qr0);
+
+        // The frame number is part of the QR payload: frame 1 (same second) differs.
+        let payload1 = format!("OPENSIGHT {} F{:06}", format_tc(1, 25.0), 1);
+        let qr1 = crate::qr::encode_qr_options(&payload1, crate::qr::QrEcc::L, None, None, Some(false)).unwrap();
+        let mut next = vec![0u8; 330 * 330 * 3];
+        render_frame(&mut next, &spec, 1);
+        assert_ne!(frame, next, "QR payload includes the frame counter");
+        assert_layout(&next, 330, &qr1);
+        // Timecode changes too.
         let mut later = vec![0u8; 330 * 330 * 3];
         render_frame(&mut later, &spec, 25);
         assert_ne!(frame, later, "QR payload includes the frame timecode");
+
+        // ECC option changes the symbol (H adds error correction / matrix size).
+        let mut high = spec_value.clone();
+        high["video"]["qr_ecc"] = json!("h");
+        let high_spec = parse_spec(&high).unwrap();
+        assert_eq!(high_spec.video.qr_ecc, crate::qr::QrEcc::H);
+        let qr_h = crate::qr::encode_qr_options(&payload0, crate::qr::QrEcc::H, None, None, Some(false)).unwrap();
+        assert_ne!((qr_h.version, qr_h.size), (qr0.version, qr0.size));
+        let mut high_frame = vec![0u8; 330 * 330 * 3];
+        render_frame(&mut high_frame, &high_spec, 0);
+        assert_layout(&high_frame, 330, &qr_h);
+        assert_ne!(frame, high_frame, "ECC level changes the rendered QR");
     }
 
     #[test]
