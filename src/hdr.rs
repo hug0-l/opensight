@@ -399,8 +399,6 @@ mod tests {
     }
 
     #[test]
-    fn hlg_ootf_neutral_gray_and_peak_scaling() {
-        #[test]
     fn hlg_system_gamma_matches_recovered_formula() {
         assert!((hlg_system_gamma(1000.0) - 1.2).abs() < 1e-6);
         assert!((hlg_system_gamma(4000.0) - (1.2 + 0.42 * 4.0f64.log10() as f32)).abs() < 1e-5);
@@ -409,7 +407,9 @@ mod tests {
         assert_eq!(hlg_system_gamma(f32::NAN), 1.2);
     }
 
-    // 0.2627 + 0.6780 + 0.0593 = 1.0000
+    #[test]
+    fn hlg_ootf_neutral_gray_and_peak_scaling() {
+        // 0.2627 + 0.6780 + 0.0593 = 1.0000
         assert!((BT2020_LUMA.iter().sum::<f64>() - 1.0).abs() < 1e-3);
 
         // Neutral scene: display = peak * s^gamma.
