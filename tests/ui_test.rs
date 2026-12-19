@@ -1,0 +1,609 @@
+//! Embedded Web GUI tests: direct handler routing, API contracts, body/head guards,
+//! a real TCP roundtrip, and the `opensight ui` CLI with a pre-opened file.
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use opensight_engine::engine::VERSION;
+use opensight_engine::hdr::{self, ToneMapConfig};
+use opensight_engine::ui::{self, Request, Response, UiState, APP_JS, INDEX_HTML, STYLE_CSS};
+use serde_json::{json, Value};
+
+fn get(path: &str) -> Request {
+    Request { method: "GET".into(), path: path.into(), body: Vec::new() }
+}
+
+fn post(path: &str, body: Value) -> Request {
+    Request { method: "POST".into(), path: path.into(), body: serde_json::to_vec(&body).unwrap() }
+}
+
+fn body_json(resp: &Response) -> Value {
+    serde_json::from_slice(&resp.body).expect("response body is JSON")
+}
+
+fn body_text(resp: &Response) -> String {
+    String::from_utf8_lossy(&resp.body).into_owned()
+}
+
+fn bx(typ: &str, body: &[u8]) -> Vec<u8> {
+    let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+    v.extend_from_slice(typ.as_bytes());
+    v.extend_from_slice(body);
+    v
+}
+
+fn trak(handler: &str) -> Vec<u8> {
+    let mut hdlr = vec![0u8; 8];
+    hdlr.extend_from_slice(handler.as_bytes());
+    hdlr.extend_from_slice(&[0u8; 12]);
+    bx("trak", &bx("mdia", &bx("hdlr", &hdlr)))
+}
+
+/// Minimal ISO-BMFF sample: mp42, timescale 600, duration 1800 (3 s), 3 tracks.
+fn sample_mp4() -> Vec<u8> {
+    let mut ftyp_body = b"mp42".to_vec();
+    ftyp_body.extend_from_slice(&[0, 0, 0, 0]);
+    ftyp_body.extend_from_slice(b"mp42isom");
+    let ftyp = bx("ftyp", &ftyp_body);
+    let mut mvhd = vec![0u8; 20];
+    mvhd[12..16].copy_from_slice(&600u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&1800u32.to_be_bytes());
+    let mut moov_body = bx("mvhd", &mvhd);
+    moov_body.extend(trak("vide"));
+    moov_body.extend(trak("soun"));
+    moov_body.extend(trak("text"));
+    let moov = bx("moov", &moov_body);
+    let mdat = bx("mdat", &[1u8; 32]);
+    [ftyp, moov, mdat].concat()
+}
+
+/// Minimal 16-bit mono PCM WAV: 8000 Hz, 1600 data bytes (0.1 s).
+fn sample_wav() -> Vec<u8> {
+    let data_len: u32 = 800 * 2;
+    let mut v = Vec::new();
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(36 + data_len).to_le_bytes());
+    v.extend_from_slice(b"WAVEfmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&8000u32.to_le_bytes());
+    v.extend_from_slice(&16000u32.to_le_bytes());
+    v.extend_from_slice(&2u16.to_le_bytes());
+    v.extend_from_slice(&16u16.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&data_len.to_le_bytes());
+    v.resize(v.len() + data_len as usize, 0);
+    v
+}
+
+fn temp_file(name: &str, ext: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let mut p = std::env::temp_dir();
+    p.push(format!("opensight_ui_{}_{}.{}", name, std::process::id(), ext));
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+// ---------------------------------------------------------------------------
+// Embedded assets and routing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn index_route_serves_embedded_html_with_mount() {
+    let mut state = UiState::new();
+    let resp = state.handle(&get("/"));
+    assert_eq!(resp.status, 200);
+    assert!(resp.content_type.starts_with("text/html"), "{}", resp.content_type);
+    let html = body_text(&resp);
+    assert_eq!(html, INDEX_HTML);
+    assert!(html.contains("OpenSight"), "product name missing");
+    assert!(html.contains("id=\"app\""), "app mount missing");
+    assert!(html.contains("/ui/app.js"), "app script missing");
+    assert!(html.contains("/ui/style.css"), "stylesheet missing");
+}
+
+#[test]
+fn assets_are_self_contained_without_external_requests() {
+    // No CDNs, remote fonts, remote scripts or absolute network URLs in any asset.
+    for (name, text) in [("index.html", INDEX_HTML), ("app.js", APP_JS), ("style.css", STYLE_CSS)] {
+        for needle in [
+            "//cdn.",
+            "fonts.googleapis",
+            "fonts.gstatic",
+            "unpkg.com",
+            "jsdelivr",
+            "cdnjs",
+            "@import",
+            "url(http",
+        ] {
+            assert!(!text.contains(needle), "{name} must not reference {needle}");
+        }
+    }
+    // HTML only mentions http:// inside SVG namespace declarations (xmlns), never as a fetch target.
+    for line in INDEX_HTML.lines() {
+        if line.contains("http://") || line.contains("https://") {
+            assert!(
+                line.contains("xmlns='http://www.w3.org/2000/svg'") || line.contains("xmlns=\"http://www.w3.org/2000/svg\""),
+                "unexpected network URL in index.html: {line}"
+            );
+        }
+    }
+    assert!(!APP_JS.contains("http://") && !APP_JS.contains("https://"));
+    assert!(!STYLE_CSS.contains("http://") && !STYLE_CSS.contains("https://"));
+}
+
+#[test]
+fn asset_routes_serve_javascript_and_css() {
+    let mut state = UiState::new();
+
+    let js = state.handle(&get("/ui/app.js"));
+    assert_eq!(js.status, 200);
+    assert!(js.content_type.starts_with("application/javascript"), "{}", js.content_type);
+    assert_eq!(body_text(&js), APP_JS);
+    assert!(APP_JS.contains("/api/state") && APP_JS.contains("/api/inspect"));
+    assert!(APP_JS.contains("/api/command") && APP_JS.contains("/api/hdr"));
+
+    let css = state.handle(&get("/ui/style.css"));
+    assert_eq!(css.status, 200);
+    assert!(css.content_type.starts_with("text/css"), "{}", css.content_type);
+    assert_eq!(body_text(&css), STYLE_CSS);
+}
+
+#[test]
+fn unknown_routes_and_wrong_methods_return_json_errors() {
+    let mut state = UiState::new();
+
+    let missing = state.handle(&get("/nope"));
+    assert_eq!(missing.status, 404);
+    assert!(missing.content_type.starts_with("application/json"));
+    assert!(body_json(&missing)["error"].as_str().unwrap().contains("not found"));
+
+    for req in [
+        get("/api/inspect"),
+        get("/api/command"),
+        get("/api/hdr"),
+        post("/", json!({})),
+        post("/ui/app.js", json!({})),
+        Request { method: "PUT".into(), path: "/api/state".into(), body: Vec::new() },
+    ] {
+        let resp = state.handle(&req);
+        assert_eq!(resp.status, 405, "{} {}", req.method, req.path);
+        assert!(resp.content_type.starts_with("application/json"));
+        assert!(body_json(&resp)["error"].as_str().unwrap().contains("method not allowed"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+#[test]
+fn state_route_reports_product_version_and_no_document() {
+    let mut state = UiState::new();
+    let resp = state.handle(&get("/api/state"));
+    assert_eq!(resp.status, 200);
+    assert!(resp.content_type.starts_with("application/json"));
+    let v = body_json(&resp);
+    assert_eq!(v["product"], "OpenSight");
+    assert_eq!(v["version"], VERSION);
+    assert_eq!(v["document_open"], false);
+    assert!(v["document"].is_null());
+    assert!(v["analysis"].is_null());
+    assert!(state.loaded_path().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// HDR calculator API
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hdr_route_maps_pq_and_hlg_like_the_library() {
+    let mut state = UiState::new();
+    let cfg = ToneMapConfig::default();
+
+    let input = [0.5f32, 0.25, 0.75];
+    let resp = state.handle(&post("/api/hdr", json!({ "transfer": "pq", "rgb": input })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    assert!(resp.content_type.starts_with("application/json"));
+    let v = body_json(&resp);
+    assert_eq!(v["kind"], "hdr tone map");
+    assert_eq!(v["transfer"], "pq");
+    assert_eq!(v["input"], json!(input));
+    let out = v["output"].as_array().expect("output array");
+    assert_eq!(out.len(), 3);
+    let expected = hdr::tone_map_pq_to_sdr(input, &cfg);
+    for (got, want) in out.iter().zip(expected) {
+        let g = got.as_f64().unwrap();
+        assert!((g - want as f64).abs() < 1e-6, "pq channel {g} vs {want}");
+        assert!((0.0..=1.0).contains(&g), "out of range {g}");
+    }
+    assert_eq!(v["config"]["max_display_luminance"], 1000.0);
+    assert!((v["config"]["hlg_gamma"].as_f64().unwrap() - 1.2).abs() < 1e-6);
+    assert_eq!(v["config"]["view_exposure_gain"], 1.0);
+
+    // HLG with a case-insensitive transfer name.
+    let input = [0.2f32, 0.4, 0.6];
+    let resp = state.handle(&post("/api/hdr", json!({ "transfer": "HLG", "rgb": input })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    let v = body_json(&resp);
+    assert_eq!(v["kind"], "hdr tone map");
+    assert_eq!(v["transfer"], "hlg");
+    assert_eq!(v["input"], json!(input));
+    let expected = hdr::tone_map_hlg_to_sdr(input, &cfg);
+    for (got, want) in v["output"].as_array().unwrap().iter().zip(expected) {
+        let g = got.as_f64().unwrap();
+        assert!((g - want as f64).abs() < 1e-6, "hlg channel {g} vs {want}");
+        assert!((0.0..=1.0).contains(&g), "out of range {g}");
+    }
+}
+
+#[test]
+fn hdr_route_rejects_bad_bodies_with_json_errors() {
+    let mut state = UiState::new();
+    for body in [
+        json!({ "transfer": "srgb", "rgb": [0.5, 0.5, 0.5] }),
+        json!({ "transfer": "pq", "rgb": [0.5, 0.5] }),
+        json!({ "transfer": "pq", "rgb": [0.5, 0.5, 0.5, 0.5] }),
+        json!({ "transfer": "pq", "rgb": [0.5, "x", 0.5] }),
+        json!({ "transfer": "pq", "rgb": [0.5, 0.5, null] }),
+        json!({ "transfer": "pq", "rgb": [1e300, 0.0, 0.0] }),
+        json!({ "transfer": "pq" }),
+        json!({ "rgb": [0.5, 0.5, 0.5] }),
+    ] {
+        let resp = state.handle(&post("/api/hdr", body.clone()));
+        assert_eq!(resp.status, 400, "expected 400 for {body}");
+        assert!(resp.content_type.starts_with("application/json"));
+        assert!(body_json(&resp)["error"].is_string(), "error JSON missing for {body}");
+    }
+
+    for raw in [&b""[..], &b"{not json"[..], &b"[1,2,3]"[..], &b"\"text\""[..]] {
+        let req = Request { method: "POST".into(), path: "/api/hdr".into(), body: raw.to_vec() };
+        let resp = state.handle(&req);
+        assert_eq!(resp.status, 400, "raw body {:?}", String::from_utf8_lossy(raw));
+        assert!(body_json(&resp)["error"].is_string());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inspector API + state + Engine console coherence
+// ---------------------------------------------------------------------------
+
+#[test]
+fn inspect_route_probes_media_analyses_and_feeds_state_and_console() {
+    let mp4 = temp_file("inspect", "mp4", &sample_mp4());
+    let mp4_str = mp4.to_str().unwrap().to_string();
+    let mut state = UiState::new();
+
+    let resp = state.handle(&post("/api/inspect", json!({ "path": mp4_str })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    assert!(resp.content_type.starts_with("application/json"));
+    let v = body_json(&resp);
+    assert_eq!(v["kind"], "container properties");
+    assert_eq!(v["format"], "ISO-BMFF");
+    assert_eq!(v["path"], mp4_str);
+    assert_eq!(v["major brand"], "mp42");
+    assert_eq!(v["estimated duration"], 3000);
+    assert_eq!(v["video track count"], 1);
+    assert_eq!(v["audio track count"], 1);
+    assert_eq!(v["subtitle track count"], 1);
+    assert!(v["size"].as_u64().unwrap() > 0);
+    assert!(v["video codecs"].is_array());
+    assert!(v["audio codecs"].is_array());
+
+    let analysis = &v["analysis"];
+    assert_eq!(analysis["kind"], "analysis");
+    assert_eq!(analysis["path"], mp4_str);
+    let findings = analysis["findings"].as_array().expect("findings array");
+    assert_eq!(analysis["finding count"].as_u64().unwrap() as usize, findings.len());
+    let providers: Vec<&str> = analysis["providers"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(providers.contains(&"container-sanity"));
+    assert!(providers.contains(&"missing-subtitle"));
+    assert!(
+        findings.iter().any(|f| f["severity"] == "info" && f["message"].as_str().unwrap().contains("ISO-BMFF")),
+        "expected container-ok info finding in {findings:?}"
+    );
+    for f in findings {
+        assert!(f["severity"].is_string() && f["id"].is_string() && f["message"].is_string());
+    }
+
+    // /api/state now reports the same document and analysis.
+    let s = body_json(&state.handle(&get("/api/state")));
+    assert_eq!(s["document_open"], true);
+    assert_eq!(s["document"]["path"], mp4_str);
+    assert_eq!(s["document"]["format"], "ISO-BMFF");
+    assert_eq!(s["document"]["major brand"], "mp42");
+    assert_eq!(s["analysis"]["findings"], analysis["findings"]);
+    assert_eq!(state.loaded_path(), Some(mp4_str.as_str()));
+
+    // The Engine console operates on the file the inspector opened.
+    let cmd = body_json(&state.handle(&post("/api/command", json!({ "command": "inspect container" }))));
+    assert_eq!(cmd["replies"][0]["kind"], "container properties");
+    assert_eq!(cmd["replies"][0]["audio track count"], 1);
+    assert_eq!(cmd["replies"][0]["estimated duration"], 3000);
+
+    // Inspecting a file of another format replaces the document and its analysis.
+    let wav = temp_file("inspect", "wav", &sample_wav());
+    let wav_str = wav.to_str().unwrap().to_string();
+    let resp = state.handle(&post("/api/inspect", json!({ "path": wav_str })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    let v = body_json(&resp);
+    assert_eq!(v["format"], "WAV");
+    assert_eq!(v["sample rate"], 8000);
+    assert!(v["analysis"]["findings"].as_array().unwrap().iter().any(|f| f["id"] == "container-ok"));
+    assert_eq!(state.loaded_path(), Some(wav_str.as_str()));
+    let s = body_json(&state.handle(&get("/api/state")));
+    assert_eq!(s["document"]["format"], "WAV");
+
+    let _ = std::fs::remove_file(&mp4);
+    let _ = std::fs::remove_file(&wav);
+}
+
+#[test]
+fn inspect_route_guards_paths_and_malformed_media() {
+    let mut state = UiState::new();
+
+    let missing = state.handle(&post("/api/inspect", json!({ "path": "C:/definitely/not/here/opensight_ui_missing.mp4" })));
+    assert_eq!(missing.status, 404);
+    assert!(body_json(&missing)["error"].as_str().unwrap().contains("cannot read"));
+    assert!(state.loaded_path().is_none());
+
+    for body in [
+        json!({}),
+        json!({ "path": 5 }),
+        json!({ "path": null }),
+        json!({ "path": "" }),
+        json!({ "path": "   " }),
+        json!({ "path": "bad\u{0000}path" }),
+    ] {
+        let resp = state.handle(&post("/api/inspect", body.clone()));
+        assert_eq!(resp.status, 400, "expected 400 for {body}");
+        assert!(body_json(&resp)["error"].is_string());
+    }
+
+    let not_media = temp_file("notmedia", "bin", b"this is definitely not a media container");
+    let resp = state.handle(&post("/api/inspect", json!({ "path": not_media.to_str().unwrap() })));
+    assert_eq!(resp.status, 422);
+    let err = body_json(&resp)["error"].as_str().unwrap().to_string();
+    assert!(err.contains("unrecognised or malformed media"), "{err}");
+    assert!(state.loaded_path().is_none());
+    let s = body_json(&state.handle(&get("/api/state")));
+    assert_eq!(s["document_open"], false);
+
+    for raw in [&b""[..], &b"{"[..], &b"[]"[..]] {
+        let req = Request { method: "POST".into(), path: "/api/inspect".into(), body: raw.to_vec() };
+        assert_eq!(state.handle(&req).status, 400);
+    }
+    let _ = std::fs::remove_file(&not_media);
+}
+
+#[test]
+fn command_route_returns_engine_replies_and_keeps_state_in_sync() {
+    let mut state = UiState::new();
+
+    let v = body_json(&state.handle(&post("/api/command", json!({ "command": "version" }))));
+    assert_eq!(v["kind"], "engine replies");
+    assert_eq!(v["command"], "version");
+    assert_eq!(v["replies"][0]["kind"], "version");
+    assert_eq!(v["replies"][0]["version"], VERSION);
+    assert_eq!(v["replies"][0]["display version"], format!("OpenSight {VERSION}"));
+
+    // Engine errors and accepted-but-silent commands are both passed through.
+    let v = body_json(&state.handle(&post("/api/command", json!({ "command": "inspect audio 0" }))));
+    assert_eq!(v["replies"][0]["kind"], "error");
+    let v = body_json(&state.handle(&post("/api/command", json!({ "command": "loop on" }))));
+    assert_eq!(v["replies"], json!([]));
+
+    // `start server <port> <file>` opens a document for the console; the GUI view follows it.
+    let mp4 = temp_file("cmd", "mp4", &sample_mp4());
+    let mp4_str = mp4.to_str().unwrap().to_string();
+    let cmd = format!("start server 20000 {mp4_str}");
+    let v = body_json(&state.handle(&post("/api/command", json!({ "command": cmd }))));
+    assert_eq!(v["replies"], json!([]));
+    let s = body_json(&state.handle(&get("/api/state")));
+    assert_eq!(s["document_open"], true);
+    assert_eq!(s["document"]["path"], mp4_str);
+    assert_eq!(s["analysis"]["kind"], "analysis");
+
+    // Mutating the Engine document (not its path) keeps the GUI document.
+    state.handle(&post("/api/command", json!({ "command": "video size 1280 720" })));
+    assert_eq!(state.loaded_path(), Some(mp4_str.as_str()));
+    let v = body_json(&state.handle(&post("/api/command", json!({ "command": "inspect video" }))));
+    assert_eq!(v["replies"][0]["display width"], 1280);
+    assert_eq!(v["replies"][0]["display height"], 720);
+
+    // `close window` clears the document in both Engine and GUI.
+    state.handle(&post("/api/command", json!({ "command": "close window" })));
+    let s = body_json(&state.handle(&get("/api/state")));
+    assert_eq!(s["document_open"], false);
+    assert!(s["document"].is_null());
+    assert!(s["analysis"].is_null());
+    assert!(state.loaded_path().is_none());
+
+    for body in [json!({}), json!({ "command": 12 }), json!({ "command": null })] {
+        let resp = state.handle(&post("/api/command", body.clone()));
+        assert_eq!(resp.status, 400, "expected 400 for {body}");
+        assert!(body_json(&resp)["error"].is_string());
+    }
+    let _ = std::fs::remove_file(&mp4);
+}
+
+// ---------------------------------------------------------------------------
+// Real TCP roundtrip over the std-only server
+// ---------------------------------------------------------------------------
+
+fn parse_response(raw: &[u8]) -> (u16, HashMap<String, String>, Vec<u8>) {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").expect("response head terminator");
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let status: u16 = head
+        .lines()
+        .next()
+        .expect("status line")
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("numeric status");
+    let mut headers = HashMap::new();
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    (status, headers, raw[split + 4..].to_vec())
+}
+
+fn tcp_exchange(addr: std::net::SocketAddr, raw_request: &[u8]) -> (u16, HashMap<String, String>, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(raw_request).unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    parse_response(&raw)
+}
+
+#[test]
+fn tcp_roundtrip_serves_assets_api_and_rejects_oversized_bodies() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(Mutex::new(UiState::new()));
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming().take(4) {
+            let mut stream = stream.unwrap();
+            ui::handle_stream(&mut stream, &state);
+        }
+    });
+
+    // 1) GET / → HTML asset with security headers.
+    let (status, headers, body) = tcp_exchange(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    assert!(headers["content-type"].starts_with("text/html"));
+    assert_eq!(headers["content-length"].parse::<usize>().unwrap(), body.len());
+    assert_eq!(headers["connection"], "close");
+    assert!(headers["content-security-policy"].contains("default-src 'none'"));
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("OpenSight") && html.contains("id=\"app\""));
+
+    // 2) GET /api/state with a query string → JSON state.
+    let (status, headers, body) = tcp_exchange(
+        addr,
+        b"GET /api/state?fresh=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    assert!(headers["content-type"].starts_with("application/json"));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["product"], "OpenSight");
+    assert_eq!(v["document_open"], false);
+
+    // 3) POST /api/hdr with a Content-Length body.
+    let payload = json!({ "transfer": "pq", "rgb": [0.5, 0.5, 0.5] }).to_string();
+    let req = format!(
+        "POST /api/hdr HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let (status, headers, body) = tcp_exchange(addr, req.as_bytes());
+    assert_eq!(status, 200);
+    assert!(headers["content-type"].starts_with("application/json"));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["kind"], "hdr tone map");
+    assert_eq!(v["transfer"], "pq");
+    assert_eq!(v["output"].as_array().unwrap().len(), 3);
+
+    // 4) Declared body larger than the cap is rejected before reading it.
+    let (status, headers, body) = tcp_exchange(
+        addr,
+        b"POST /api/hdr HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 413);
+    assert!(headers["content-type"].starts_with("application/json"));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert!(v["error"].as_str().unwrap().contains("exceeds"));
+    assert!(ui::MAX_BODY_BYTES < 999_999_999);
+
+    server.join().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// CLI: `opensight ui <port> [file]`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_ui_serves_preloaded_file_and_validates_arguments() {
+    let exe = env!("CARGO_BIN_EXE_opensight");
+
+    // Ports <= 1023 are refused before binding.
+    let out = Command::new(exe).args(["ui", "80"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(64));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("port must be an integer > 1023"));
+
+    // An unreadable warm-up file fails fast with the CLI's "cannot read" code.
+    let out = Command::new(exe)
+        .args(["ui", "8123", "C:/definitely/not/here/opensight-ui-missing.bin"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read"));
+
+    // Free port, then spawn `opensight ui <port> <mp4>`.
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mp4 = temp_file("cli", "mp4", &sample_mp4());
+    let mp4_str = mp4.to_str().unwrap().to_string();
+    let mut child = Command::new(exe)
+        .args(["ui", &port.to_string(), &mp4_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let start = Instant::now();
+    let ready = loop {
+        if TcpStream::connect(addr).is_ok() {
+            break true;
+        }
+        if start.elapsed() >= Duration::from_secs(10) {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    assert!(ready, "opensight ui did not start listening on port {port}");
+
+    let (status, headers, body) = tcp_exchange(
+        addr,
+        b"GET /api/state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    assert!(headers["content-type"].starts_with("application/json"));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["product"], "OpenSight");
+    assert_eq!(v["version"], VERSION);
+    assert_eq!(v["document_open"], true);
+    assert_eq!(v["document"]["path"], mp4_str);
+    assert_eq!(v["document"]["format"], "ISO-BMFF");
+    assert_eq!(v["document"]["major brand"], "mp42");
+    assert_eq!(v["analysis"]["kind"], "analysis");
+    assert!(v["analysis"]["finding count"].as_u64().unwrap() >= 1);
+
+    // The served HTML is the embedded asset.
+    let (status, headers, body) = tcp_exchange(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    assert!(headers["content-type"].starts_with("text/html"));
+    assert!(String::from_utf8_lossy(&body).contains("OpenSight"));
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&mp4);
+}

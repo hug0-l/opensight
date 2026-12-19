@@ -466,23 +466,29 @@ impl Engine {
     }
 
     /// Build a document from a file: real ISO-BMFF probe when possible, defaults otherwise.
-    fn open_document(path: &str) -> Document {
+    pub fn open_document(path: &str) -> Document {
+        match std::fs::read(path) {
+            Ok(bytes) => Self::document_from_bytes(path, &bytes),
+            Err(_) => Document::new(path),
+        }
+    }
+
+    /// Build a document from already-loaded file bytes (ISO-BMFF probe when possible).
+    pub fn document_from_bytes(path: &str, bytes: &[u8]) -> Document {
         let mut doc = Document::new(path);
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Ok(info) = crate::mp4::probe_mp4(&bytes) {
-                doc.duration_millis = info.duration_millis;
-                doc.video.duration_millis = info.duration_millis;
-                doc.video.time_scale = info.timescale.max(1);
-                if info.timescale > 0 {
-                    doc.video.frame_count = info.duration.saturating_mul(30000) / info.timescale as u64;
-                }
-                doc.audio = (0..info.audio_tracks)
-                    .map(|i| Track { kind: "audio", label: format!("Audio {}", i + 1) })
-                    .collect();
-                doc.subtitles = (0..info.subtitle_tracks)
-                    .map(|i| Track { kind: "subtitle", label: format!("Subtitle {}", i + 1) })
-                    .collect();
+        if let Ok(info) = crate::mp4::probe_mp4(bytes) {
+            doc.duration_millis = info.duration_millis;
+            doc.video.duration_millis = info.duration_millis;
+            doc.video.time_scale = info.timescale.max(1);
+            if info.timescale > 0 {
+                doc.video.frame_count = info.duration.saturating_mul(30000) / info.timescale as u64;
             }
+            doc.audio = (0..info.audio_tracks)
+                .map(|i| Track { kind: "audio", label: format!("Audio {}", i + 1) })
+                .collect();
+            doc.subtitles = (0..info.subtitle_tracks)
+                .map(|i| Track { kind: "subtitle", label: format!("Subtitle {}", i + 1) })
+                .collect();
         }
         doc
     }

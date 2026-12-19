@@ -1,0 +1,137 @@
+//! Shared JSON report builders used by the CLI and the embedded Web GUI.
+//!
+//! * [`inspect_json`] — the single implementation of the container/image property probe
+//!   report (`opensight inspect`, the GUI inspector).
+//! * [`analysis_report`] — runs the v1 [`AnalysisEngine`] providers over a buffer.
+//! * [`hdr_report`] — the PQ/HLG → SDR tone-map report (`opensight hdr`, HDR calculator).
+use serde_json::{json, Value};
+
+use crate::analysis::{AnalysisContext, AnalysisEngine};
+use crate::hdr::{self, ToneMapConfig};
+use crate::{avi, ebml, image, mpegts, mp4, wav};
+
+fn file_name(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(path)
+}
+
+/// Probe a media buffer and describe it as the CLI's `container properties` /
+/// `image properties` JSON, or `Err("unrecognised or malformed media")`.
+pub fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
+    if let Ok(info) = mp4::probe_mp4(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "ISO-BMFF",
+            "path": path,
+            "file name": file_name(path),
+            "size": bytes.len(),
+            "major brand": info.major_brand,
+            "compatible brands": info.compatible_brands,
+            "timescale": info.timescale,
+            "duration": info.duration,
+            "estimated duration": info.duration_millis,
+            "video track count": info.video_tracks,
+            "audio track count": info.audio_tracks,
+            "subtitle track count": info.subtitle_tracks,
+            "video codecs": info.video_codecs,
+            "audio codecs": info.audio_codecs,
+        }));
+    }
+    if let Ok(info) = wav::probe_wav(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "WAV",
+            "path": path,
+            "file name": file_name(path),
+            "size": bytes.len(),
+            "format tag": info.format_tag, "channels": info.channels,
+            "sample rate": info.sample_rate, "bits per sample": info.bits_per_sample,
+            "data bytes": info.data_bytes, "estimated duration": info.duration_millis,
+            "video track count": 0, "audio track count": 1, "subtitle track count": 0,
+        }));
+    }
+    if let Ok(info) = mpegts::probe_ts(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "MPEG-TS",
+            "path": path,
+            "file name": file_name(path),
+            "size": bytes.len(),
+            "packets": info.packets, "programs": info.programs,
+            "video track count": info.video_streams,
+            "audio track count": info.audio_streams, "subtitle track count": 0,
+        }));
+    }
+    if let Ok(info) = avi::probe_avi(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "AVI",
+            "path": path,
+            "file name": file_name(path),
+            "size": bytes.len(),
+            "width": info.width, "height": info.height,
+            "microseconds per frame": info.microseconds_per_frame,
+            "total frames": info.total_frames,
+            "estimated duration": info.duration_millis,
+            "video track count": info.video_streams,
+            "audio track count": info.audio_streams,
+            "subtitle track count": info.text_streams,
+        }));
+    }
+    if let Ok(info) = ebml::probe_ebml(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "Matroska",
+            "path": path,
+            "file name": file_name(path),
+            "size": bytes.len(),
+            "doc type": info.doc_type, "timecode scale": info.timecode_scale,
+            "duration": info.duration_units, "estimated duration": info.duration_millis,
+            "video track count": info.video_tracks,
+            "audio track count": info.audio_tracks,
+            "subtitle track count": info.subtitle_tracks,
+        }));
+    }
+    if let Ok(img) = image::probe_image(bytes) {
+        return Ok(json!({
+            "kind": "image properties", "format": img.format,
+            "path": path,
+            "file name": file_name(path),
+            "size": bytes.len(), "width": img.width, "height": img.height,
+        }));
+    }
+    Err("unrecognised or malformed media".into())
+}
+
+/// Run the v1 analysis providers over `bytes` and return the `kind: analysis` report.
+pub fn analysis_report(path: &str, bytes: &[u8]) -> Value {
+    let engine = AnalysisEngine::v1();
+    let ctx = AnalysisContext::new(path, bytes);
+    let findings = engine.run(&ctx);
+    json!({
+        "kind": "analysis",
+        "path": path,
+        "providers": engine.provider_names(),
+        "finding count": findings.len(),
+        "findings": findings.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
+    })
+}
+
+/// Tone-map encoded RGB (`0..1`) for `"pq"` or `"hlg"` (case-insensitive) with the
+/// default [`ToneMapConfig`] and return the `kind: hdr tone map` report.
+pub fn hdr_report(transfer: &str, rgb: [f32; 3]) -> Result<Value, String> {
+    let cfg = ToneMapConfig::default();
+    let (transfer, output) = match transfer.to_ascii_lowercase().as_str() {
+        "pq" => ("pq", hdr::tone_map_pq_to_sdr(rgb, &cfg)),
+        "hlg" => ("hlg", hdr::tone_map_hlg_to_sdr(rgb, &cfg)),
+        _ => return Err("transfer must be pq or hlg".into()),
+    };
+    Ok(json!({
+        "kind": "hdr tone map",
+        "transfer": transfer,
+        "input": rgb,
+        "output": output,
+        "config": {
+            "max_display_luminance": cfg.max_display_luminance,
+            "hlg_gamma": cfg.hlg_gamma,
+            "view_exposure_gain": cfg.view_exposure_gain,
+        },
+    }))
+}

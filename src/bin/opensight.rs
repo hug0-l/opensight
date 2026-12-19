@@ -1,95 +1,11 @@
-//! OpenSight CLI — inspect, analyze, URI dispatch, Engine REPL, and WebSocket server.
+//! OpenSight CLI — inspect, analyze, URI dispatch, Engine REPL, WebSocket server, Web GUI.
 use std::io::{self, BufRead, Write};
 use std::net::TcpListener;
 use std::process::ExitCode;
 
 use opensight_engine::engine::VERSION;
-use opensight_engine::{
-    analysis::{AnalysisContext, AnalysisEngine}, avi, ebml, ffmpeg, hdr, image, mpegts, mp4, uri,
-    wav, ws, Engine,
-};
-use serde_json::{json, Value};
-
-fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
-    if let Ok(info) = mp4::probe_mp4(bytes) {
-        return Ok(json!({
-            "kind": "container properties", "format": "ISO-BMFF",
-            "path": path,
-            "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
-            "size": bytes.len(),
-            "major brand": info.major_brand,
-            "compatible brands": info.compatible_brands,
-            "timescale": info.timescale,
-            "duration": info.duration,
-            "estimated duration": info.duration_millis,
-            "video track count": info.video_tracks,
-            "audio track count": info.audio_tracks,
-            "subtitle track count": info.subtitle_tracks,
-            "video codecs": info.video_codecs,
-            "audio codecs": info.audio_codecs,
-        }));
-    }
-    if let Ok(info) = wav::probe_wav(bytes) {
-        return Ok(json!({
-            "kind": "container properties", "format": "WAV",
-            "path": path,
-            "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
-            "size": bytes.len(),
-            "format tag": info.format_tag, "channels": info.channels,
-            "sample rate": info.sample_rate, "bits per sample": info.bits_per_sample,
-            "data bytes": info.data_bytes, "estimated duration": info.duration_millis,
-            "video track count": 0, "audio track count": 1, "subtitle track count": 0,
-        }));
-    }
-    if let Ok(info) = mpegts::probe_ts(bytes) {
-        return Ok(json!({
-            "kind": "container properties", "format": "MPEG-TS",
-            "path": path,
-            "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
-            "size": bytes.len(),
-            "packets": info.packets, "programs": info.programs,
-            "video track count": info.video_streams,
-            "audio track count": info.audio_streams, "subtitle track count": 0,
-        }));
-    }
-    if let Ok(info) = avi::probe_avi(bytes) {
-        return Ok(json!({
-            "kind": "container properties", "format": "AVI",
-            "path": path,
-            "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
-            "size": bytes.len(),
-            "width": info.width, "height": info.height,
-            "microseconds per frame": info.microseconds_per_frame,
-            "total frames": info.total_frames,
-            "estimated duration": info.duration_millis,
-            "video track count": info.video_streams,
-            "audio track count": info.audio_streams,
-            "subtitle track count": info.text_streams,
-        }));
-    }
-    if let Ok(info) = ebml::probe_ebml(bytes) {
-        return Ok(json!({
-            "kind": "container properties", "format": "Matroska",
-            "path": path,
-            "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
-            "size": bytes.len(),
-            "doc type": info.doc_type, "timecode scale": info.timecode_scale,
-            "duration": info.duration_units, "estimated duration": info.duration_millis,
-            "video track count": info.video_tracks,
-            "audio track count": info.audio_tracks,
-            "subtitle track count": info.subtitle_tracks,
-        }));
-    }
-    if let Ok(img) = image::probe_image(bytes) {
-        return Ok(json!({
-            "kind": "image properties", "format": img.format,
-            "path": path,
-            "file name": std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path),
-            "size": bytes.len(), "width": img.width, "height": img.height,
-        }));
-    }
-    Err("unrecognised or malformed media".into())
-}
+use opensight_engine::{ffmpeg, inspect, ui, uri, wav, ws, Engine};
+use serde_json::json;
 
 fn cmd_inspect(path: &str) -> ExitCode {
     let bytes = match std::fs::read(path) {
@@ -99,7 +15,7 @@ fn cmd_inspect(path: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match inspect_json(path, &bytes) {
+    match inspect::inspect_json(path, &bytes) {
         Ok(v) => {
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
             ExitCode::SUCCESS
@@ -119,16 +35,7 @@ fn cmd_analyze(path: &str) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let engine = AnalysisEngine::v1();
-    let ctx = AnalysisContext::new(path, &bytes);
-    let findings = engine.run(&ctx);
-    let report = json!({
-        "kind": "analysis",
-        "path": path,
-        "providers": engine.provider_names(),
-        "finding count": findings.len(),
-        "findings": findings.iter().map(|f| f.to_json()).collect::<Vec<_>>(),
-    });
+    let report = inspect::analysis_report(path, &bytes);
     println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
     ExitCode::SUCCESS
 }
@@ -144,35 +51,17 @@ fn cmd_hdr(mode: &str, r: &str, g: &str, b: &str) -> ExitCode {
         eprintln!("opensight: r, g, b must be numbers");
         return ExitCode::from(64);
     };
-    let cfg = hdr::ToneMapConfig::default();
     let input = [r, g, b];
-    let (transfer, output) = match mode.to_ascii_lowercase().as_str() {
-        "pq" => (
-            "pq",
-            hdr::tone_map_pq_to_sdr(input, &cfg),
-        ),
-        "hlg" => (
-            "hlg",
-            hdr::tone_map_hlg_to_sdr(input, &cfg),
-        ),
-        _ => {
-            eprintln!("opensight: transfer must be pq or hlg");
-            return ExitCode::from(64);
+    match inspect::hdr_report(mode, input) {
+        Ok(report) => {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+            ExitCode::SUCCESS
         }
-    };
-    let report = json!({
-        "kind": "hdr tone map",
-        "transfer": transfer,
-        "input": input,
-        "output": output,
-        "config": {
-            "max_display_luminance": cfg.max_display_luminance,
-            "hlg_gamma": cfg.hlg_gamma,
-            "view_exposure_gain": cfg.view_exposure_gain,
-        },
-    });
-    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
-    ExitCode::SUCCESS
+        Err(e) => {
+            eprintln!("opensight: {e}");
+            ExitCode::from(64)
+        }
+    }
 }
 
 fn cmd_ffprobe(path: &str) -> ExitCode {
@@ -275,6 +164,38 @@ fn cmd_serve(port: &str, path: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_ui(port: &str, path: Option<&str>) -> ExitCode {
+    let port_num: u16 = match port.parse() {
+        Ok(p) if p > 1023 => p,
+        _ => {
+            eprintln!("opensight: port must be an integer > 1023");
+            return ExitCode::from(64);
+        }
+    };
+    let mut state = ui::UiState::new();
+    if let Some(p) = path {
+        if let Err(e) = state.inspect_path(p) {
+            eprintln!("opensight: {e}");
+            return ExitCode::from(match e.status {
+                404 => 2, // cannot read (matches `inspect`)
+                422 => 3, // unrecognised or malformed media
+                _ => 64,
+            });
+        }
+    }
+    let listener = match TcpListener::bind(("127.0.0.1", port_num)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("opensight: cannot bind 127.0.0.1:{port_num}: {e}");
+            return ExitCode::from(6);
+        }
+    };
+    eprintln!("opensight: Web GUI listening on http://127.0.0.1:{port_num} (Ctrl+C to stop)");
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(state));
+    let _ = ui::serve(listener, shared);
+    ExitCode::SUCCESS
+}
+
 fn usage() {
     eprintln!("opensight {VERSION}");
     eprintln!("usage:");
@@ -287,6 +208,7 @@ fn usage() {
     eprintln!("  opensight engine [--open <file>]         line-oriented Engine protocol REPL (stdin)");
     eprintln!("  opensight trim-audio <in> <out> <ms> <ms> trim a PCM WAV to [start,end) (end 0 = EOF)");
     eprintln!("  opensight serve <port> <file>            WebSocket Engine server on 127.0.0.1:<port>");
+    eprintln!("  opensight ui <port> [file]               Web GUI on http://127.0.0.1:<port> (optional file opened)");
     eprintln!("  opensight version");
 }
 
@@ -365,6 +287,13 @@ fn main() -> ExitCode {
         Some("serve") => match (args.get(1), args.get(2)) {
             (Some(port), Some(p)) => cmd_serve(port, p),
             _ => {
+                usage();
+                ExitCode::from(64)
+            }
+        },
+        Some("ui") => match args.get(1) {
+            Some(port) => cmd_ui(port, args.get(2).map(String::as_str)),
+            None => {
                 usage();
                 ExitCode::from(64)
             }

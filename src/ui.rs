@@ -1,0 +1,463 @@
+//! Embedded OpenSight Web GUI and its std-only local HTTP server.
+//!
+//! The single-page UI lives in `ui/` at the repository root and is compiled into the
+//! binary with `include_str!`. The server binds loopback only (the CLI decides the
+//! address), answers one request per connection and closes it, and keeps the GUI state
+//! (Engine console instance + currently inspected file) behind a mutex.
+//!
+//! Routes:
+//! * `GET /`, `GET /ui/app.js`, `GET /ui/style.css` — embedded assets.
+//! * `GET /api/state` — product/version, open-document summary, analysis findings.
+//! * `POST /api/inspect` `{"path": "..."}` — probe + analyse a local file.
+//! * `POST /api/command` `{"command": "..."}` — `Engine::handle_text` replies.
+//! * `POST /api/hdr` `{"transfer": "pq|hlg", "rgb": [r, g, b]}` — tone-map report.
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::engine::{Engine, VERSION};
+use crate::inspect::{analysis_report, hdr_report, inspect_json};
+
+/// Embedded GUI assets (root `ui/`).
+pub const INDEX_HTML: &str = include_str!("../ui/index.html");
+pub const APP_JS: &str = include_str!("../ui/app.js");
+pub const STYLE_CSS: &str = include_str!("../ui/style.css");
+
+/// Product name reported by the API and shown in the GUI.
+pub const PRODUCT: &str = "OpenSight";
+
+/// Maximum accepted HTTP request body (all API payloads are small).
+pub const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Maximum accepted HTTP request head (request line + headers).
+pub const MAX_HEAD_BYTES: usize = 16 * 1024;
+
+const CT_HTML: &str = "text/html; charset=utf-8";
+const CT_JS: &str = "application/javascript; charset=utf-8";
+const CT_CSS: &str = "text/css; charset=utf-8";
+const CT_JSON: &str = "application/json; charset=utf-8";
+
+const SECURITY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\n\
+Referrer-Policy: no-referrer\r\n\
+Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
+
+/// One parsed HTTP request (path without query string).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub method: String,
+    pub path: String,
+    pub body: Vec<u8>,
+}
+
+/// One HTTP response ready to be written on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    fn new(status: u16, content_type: &'static str, body: Vec<u8>) -> Self {
+        Self { status, content_type, body }
+    }
+
+    fn json(status: u16, value: Value) -> Self {
+        let body = serde_json::to_vec(&value)
+            .unwrap_or_else(|_| br#"{"error":"response serialization failed"}"#.to_vec());
+        Self::new(status, CT_JSON, body)
+    }
+
+    fn error(status: u16, message: impl Into<String>) -> Self {
+        Self::json(status, json!({ "error": message.into() }))
+    }
+}
+
+/// API failure with the HTTP status the GUI should receive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: u16, message: impl Into<String>) -> Self {
+        Self { status, message: message.into() }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(400, message)
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+struct Loaded {
+    path: String,
+    inspect: Value,
+    analysis: Value,
+}
+
+/// State behind the GUI: the Engine console instance plus the currently inspected file.
+pub struct UiState {
+    engine: Engine,
+    loaded: Option<Loaded>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UiState {
+    pub fn new() -> Self {
+        Self { engine: Engine::new(), loaded: None }
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub fn engine_mut(&mut self) -> &mut Engine {
+        &mut self.engine
+    }
+
+    /// Path of the file currently shown in the inspector, if any.
+    pub fn loaded_path(&self) -> Option<&str> {
+        self.loaded.as_ref().map(|l| l.path.as_str())
+    }
+
+    /// Read, probe and analyse `path`, make it the Engine's open document, and return
+    /// the combined payload (every `inspect_json` field plus `"analysis"`).
+    pub fn inspect_path(&mut self, path: &str) -> Result<Value, ApiError> {
+        if path.trim().is_empty() {
+            return Err(ApiError::bad_request("path must not be empty"));
+        }
+        if path.contains('\0') {
+            return Err(ApiError::bad_request("path must not contain NUL bytes"));
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|e| ApiError::new(404, format!("cannot read {path}: {e}")))?;
+        let inspect =
+            inspect_json(path, &bytes).map_err(|e| ApiError::new(422, format!("{e} ({path})")))?;
+        let analysis = analysis_report(path, &bytes);
+        // The Engine console operates on the same document the inspector shows.
+        self.engine.set_document(Engine::document_from_bytes(path, &bytes));
+        let mut payload = inspect.clone();
+        payload["analysis"] = analysis.clone();
+        self.loaded = Some(Loaded { path: path.to_string(), inspect, analysis });
+        Ok(payload)
+    }
+
+    /// `GET /api/state` body: product/version, open-document summary and analysis.
+    pub fn state_json(&self) -> Value {
+        match &self.loaded {
+            Some(l) => json!({
+                "product": PRODUCT,
+                "version": VERSION,
+                "document_open": true,
+                "document": l.inspect.clone(),
+                "analysis": l.analysis.clone(),
+            }),
+            None => json!({
+                "product": PRODUCT,
+                "version": VERSION,
+                "document_open": false,
+                "document": Value::Null,
+                "analysis": Value::Null,
+            }),
+        }
+    }
+
+    /// Route one parsed request to an embedded asset, the API, or the Engine.
+    pub fn handle(&mut self, req: &Request) -> Response {
+        let method = req.method.to_ascii_uppercase();
+        match req.path.as_str() {
+            "/" => match method.as_str() {
+                "GET" => Response::new(200, CT_HTML, INDEX_HTML.as_bytes().to_vec()),
+                _ => method_not_allowed("GET"),
+            },
+            "/ui/app.js" => match method.as_str() {
+                "GET" => Response::new(200, CT_JS, APP_JS.as_bytes().to_vec()),
+                _ => method_not_allowed("GET"),
+            },
+            "/ui/style.css" => match method.as_str() {
+                "GET" => Response::new(200, CT_CSS, STYLE_CSS.as_bytes().to_vec()),
+                _ => method_not_allowed("GET"),
+            },
+            "/api/state" => match method.as_str() {
+                "GET" => Response::json(200, self.state_json()),
+                _ => method_not_allowed("GET"),
+            },
+            "/api/inspect" => match method.as_str() {
+                "POST" => self.api_inspect(&req.body),
+                _ => method_not_allowed("POST"),
+            },
+            "/api/command" => match method.as_str() {
+                "POST" => self.api_command(&req.body),
+                _ => method_not_allowed("POST"),
+            },
+            "/api/hdr" => match method.as_str() {
+                "POST" => Self::api_hdr(&req.body),
+                _ => method_not_allowed("POST"),
+            },
+            other => Response::error(404, format!("not found: {other}")),
+        }
+    }
+
+    fn api_inspect(&mut self, body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            let path = v
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::bad_request("missing or non-string \"path\""))?;
+            self.inspect_path(path)
+        })();
+        api_result(result)
+    }
+
+    fn api_command(&mut self, body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            let command = v
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::bad_request("missing or non-string \"command\""))?;
+            let replies: Vec<Value> = self
+                .engine
+                .handle_text(command)
+                .iter()
+                .map(|r| serde_json::from_str::<Value>(r).unwrap_or_else(|_| Value::String(r.clone())))
+                .collect();
+            self.sync_after_command();
+            Ok(json!({ "kind": "engine replies", "command": command, "replies": replies }))
+        })();
+        api_result(result)
+    }
+
+    fn api_hdr(body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            let transfer = v
+                .get("transfer")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::bad_request("missing or non-string \"transfer\""))?;
+            let arr = v
+                .get("rgb")
+                .and_then(Value::as_array)
+                .ok_or_else(|| ApiError::bad_request("missing \"rgb\" array of 3 numbers"))?;
+            if arr.len() != 3 {
+                return Err(ApiError::bad_request("\"rgb\" must contain exactly 3 numbers"));
+            }
+            let mut rgb = [0f32; 3];
+            for (i, item) in arr.iter().enumerate() {
+                let n = item
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| ApiError::bad_request(format!("\"rgb[{i}]\" must be a finite number")))?;
+                let f = n as f32;
+                if !f.is_finite() {
+                    return Err(ApiError::bad_request(format!("\"rgb[{i}]\" is out of range")));
+                }
+                rgb[i] = f;
+            }
+            hdr_report(transfer, rgb).map_err(ApiError::bad_request)
+        })();
+        api_result(result)
+    }
+
+    /// Keep the inspected-file view aligned with the Engine document: a console
+    /// `close window` clears it, and `start server <port> <file>` loads the new file.
+    fn sync_after_command(&mut self) {
+        match self.engine.document().map(|d| d.path.clone()) {
+            None => self.loaded = None,
+            Some(path) => {
+                let same = self.loaded.as_ref().is_some_and(|l| l.path == path);
+                if !same {
+                    let _ = self.inspect_path(&path);
+                }
+            }
+        }
+    }
+}
+
+fn api_result(result: Result<Value, ApiError>) -> Response {
+    match result {
+        Ok(v) => Response::json(200, v),
+        Err(e) => Response::error(e.status, e.message),
+    }
+}
+
+fn method_not_allowed(allow: &str) -> Response {
+    Response::error(405, format!("method not allowed; use {allow}"))
+}
+
+fn parse_json_object(body: &[u8]) -> Result<Value, ApiError> {
+    if body.is_empty() {
+        return Err(ApiError::bad_request("request body must be a JSON object"));
+    }
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|e| ApiError::bad_request(format!("request body is not valid JSON: {e}")))?;
+    if !v.is_object() {
+        return Err(ApiError::bad_request("request body must be a JSON object"));
+    }
+    Ok(v)
+}
+
+enum HttpError {
+    Io,
+    BadRequest(String),
+    HeadTooLarge,
+    BodyTooLarge,
+}
+
+fn find_head_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// Read one HTTP/1.x request (head + `Content-Length` body) from `stream`.
+fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError> {
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    let head_end = loop {
+        if let Some(pos) = find_head_end(&buf) {
+            break pos;
+        }
+        if buf.len() > MAX_HEAD_BYTES {
+            return Err(HttpError::HeadTooLarge);
+        }
+        let n = stream.read(&mut tmp).map_err(|_| HttpError::Io)?;
+        if n == 0 {
+            return Err(HttpError::Io);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    if head_end > MAX_HEAD_BYTES {
+        return Err(HttpError::HeadTooLarge);
+    }
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+    if method.is_empty() || target.is_empty() {
+        return Err(HttpError::BadRequest("malformed request line".into()));
+    }
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("content-length") {
+            let len: usize = value
+                .parse()
+                .map_err(|_| HttpError::BadRequest("invalid Content-Length".into()))?;
+            if content_length.is_some_and(|prev| prev != len) {
+                return Err(HttpError::BadRequest("conflicting Content-Length headers".into()));
+            }
+            content_length = Some(len);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(HttpError::BadRequest("Transfer-Encoding is not supported".into()));
+        }
+    }
+    let content_length = content_length.unwrap_or(0);
+    if content_length > MAX_BODY_BYTES {
+        return Err(HttpError::BodyTooLarge);
+    }
+    let mut body = buf[(head_end + 4).min(buf.len())..].to_vec();
+    if body.len() > content_length {
+        body.truncate(content_length);
+    }
+    while body.len() < content_length {
+        let want = (content_length - body.len()).min(tmp.len());
+        let n = stream.read(&mut tmp[..want]).map_err(|_| HttpError::Io)?;
+        if n == 0 {
+            return Err(HttpError::BadRequest("incomplete request body".into()));
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    let path = target.split(|c| c == '?' || c == '#').next().unwrap_or(target).to_string();
+    Ok(Request { method: method.to_ascii_uppercase(), path, body })
+}
+
+fn reason_phrase(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        _ => "Error",
+    }
+}
+
+fn write_response(stream: &mut TcpStream, resp: &Response) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{}",
+        resp.status,
+        reason_phrase(resp.status),
+        resp.content_type,
+        resp.body.len(),
+        SECURITY_HEADERS
+    );
+    let mut out = Vec::with_capacity(head.len() + 2 + resp.body.len());
+    out.extend_from_slice(head.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(&resp.body);
+    stream.write_all(&out)?;
+    stream.flush()
+}
+
+/// Handle exactly one HTTP request on a connected stream.
+pub fn handle_stream(stream: &mut TcpStream, state: &Mutex<UiState>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let resp = match read_request(stream) {
+        Ok(req) => {
+            let mut guard = match state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.handle(&req)
+        }
+        Err(HttpError::BodyTooLarge) => {
+            Response::error(413, format!("request body exceeds {MAX_BODY_BYTES} bytes"))
+        }
+        Err(HttpError::HeadTooLarge) => {
+            Response::error(431, format!("request headers exceed {MAX_HEAD_BYTES} bytes"))
+        }
+        Err(HttpError::BadRequest(msg)) => Response::error(400, msg),
+        Err(HttpError::Io) => return,
+    };
+    let _ = write_response(stream, &resp);
+}
+
+/// Serve the GUI on an already-bound listener (one thread per connection).
+pub fn serve(listener: TcpListener, state: Arc<Mutex<UiState>>) -> io::Result<()> {
+    for incoming in listener.incoming() {
+        match incoming {
+            Ok(mut stream) => {
+                let st = Arc::clone(&state);
+                std::thread::spawn(move || handle_stream(&mut stream, &st));
+            }
+            Err(_) => continue,
+        }
+    }
+    Ok(())
+}
