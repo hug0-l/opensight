@@ -235,3 +235,20 @@ the WPF controls (tab icons etc.). No additional executable tooling is installed
   writes for each format) — define by black-box experiments on the original.
 - SW-Q-06: exact two-way semantics of the `{/Preferences.*}` bindings in Inspector edit mode
   (Change events, validation timing).
+
+## 10. Addendum — 2026-12-18 XML/export gap pass
+
+- Inspector rows now 338 (was 298); controls 1,976; preferences controls 69; 14 commands not
+  previously listed (cmd_cancel, cmd_change_license, cmd_deactivate_license, cmd_manage_account,
+  cmd_new_signal_cancel/ok, cmd_purchase_license, cmd_renew_support, cmd_restore_license,
+  cmd_show_intro_video, cmd_splash_cancel, cmd_toggle_extmon_audio, cmd_toggle_time_remain,
+  cmd_view_privacy_policy).
+- Editable candidates per inspector tab (crop/resize/clean-aperture, color/primaries/matrix/
+  transfer/range, exposure index 320-6400 for camera raw, audio channels/sample rate/language,
+  subtitle encoding/timecode/language, flags fields) — full table in switch-xml-summary.md section 5.
+- Export: codec lists H.264/MPEG-2/ProRes/AV1/WMV and LPCM/AAC-LC/MP2/WMA9; iTunes validation rules
+  and package fields; no numeric defaults/option panels in XML (runtime-computed).
+- HDR HLSL formulas observed (ST.2084, ARIB HLG, Reinhard, BT.2020->709, gamma 2.2) replace the
+  earlier "BT.2390/2408" assumption; loudness BS1770-3/-1, scopes Luma/Vector/Component Parade.
+- Hidden controls: External Preview Output Port (SWITCHWIN-5090), Preferred External Playout
+  Division Mode (SWITCHWIN-4872); hidden AFD options; external preview AJA/BMD handshake inferred.

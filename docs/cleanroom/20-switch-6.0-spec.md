@@ -747,3 +747,27 @@ replaced by own endpoints (or disabled) — they are not part of the required be
 ## 18. Open questions specific to Switch
 SW-Q-01 (Engine JSON envelope/grammar), SW-Q-02 (preferences storage), SW-Q-03 (URL→XML task
 schema), plus per-format editable-field matrices.
+
+## 19. Addendum — 2026-12-18 RE pass (S6/S7/S8/S9)
+
+- MSI: 44 tables (`evidence/switch-msi/`, 45 TSVs); no ServiceInstall/ServiceControl/Extension/Verb/
+  ProgId/MIME/Class tables. Registry 306 rows: 64 OpenWithProgids + 44 ProgIDs x5 + `switch` and
+  `switch-license` protocol handlers + WER LocalDumps + SxS. File associations match
+  `xml\filetypes.xml` (44 types / 64 extensions / 44 ProgIDs). ProductCode `{91AC542F-...}`,
+  UpgradeCode `{F7CB88DC-...}`; features DefaultFeature + VCRedist; launch conditions Win7 SP1+,
+  .NET 4.0, x64, Media Foundation.
+- XML UI rebuilt: controls 1,976 (+107), inspector rows 338 (+43), prefs 69 (+10); 221 unique
+  command IDs (+14 unseen in spec); `cmd_add_timecode_source`/`cmd_cycle_flag_level` absent in XML;
+  Alt+6 key conflict noted (`evidence/switch-xml-summary.md`).
+- Native (`evidence/switch-native-gaps.md`): incoming binary WS handler only stores session, payload
+  ignored; outgoing binary frame = `[0x01][BE32 frame#][00 00 00][encoded image]`; audio meter JSON
+  channel is array of `{peak,rms}`, track[] has momentary/short term/integrated/range; port <=1023
+  message is 'standard port range', >1023 duplicate message separate; playback constants verified
+  (Play +-1/+-0.5, Skip +-1/+-10, SpeedStep -1/0/+1, Step +-1, Jump INT64_MIN/MAX 10 MHz ticks);
+  URL->XML task roots open/close/server/license with verified attribute sets.
+- Export/analysis (`evidence/switch-export-analysis-gaps.md`): static codec lists; 9 iTunes profiles
+  x 6 package fields + 69 validation messages; inspector editability flags + 20 conflict IDs;
+  embedded HLSL HDR = ST.2084/HLG EOTF + Reinhard + BT.2020->709 + 2.2 gamma (not BT.2390/2408);
+  BS.1770 gated/ungated loudness modes; teletext 100-899, CEA-608 CC1-4, CEA-708 S1-6, XDS rating
+  vocab; growing-file 30 s tooltip + keys; AJA delay-import + BMD COM path (no BMD playout DLL).
+  No literal `missing-subtitle` or `timecode discontinuity` detector exists in the payload.
