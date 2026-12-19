@@ -894,3 +894,33 @@ fn state_route_includes_engine_session_summary_and_file_timestamps() {
 
     let _ = std::fs::remove_file(&mp4);
 }
+
+#[test]
+fn transcode_route_validates_and_runs_when_ffmpeg_available() {
+    let mut state = UiState::new();
+    assert_eq!(state.handle(&post("/api/transcode", json!({}))).status, 400);
+    assert_eq!(
+        state.handle(&post("/api/transcode", json!({"input": "missing-file-xyz.wav", "output": "x.wav"}))).status,
+        404
+    );
+    assert_eq!(
+        state.handle(&post("/api/transcode", json!({"input": "a", "output": "b", "args": [1]}))).status,
+        400
+    );
+    let cap = opensight_engine::ffmpeg::capability();
+    if cap["available"] != true { return; }
+    let dir = std::env::temp_dir().join(format!("opensight_ui_transcode_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("in.wav");
+    std::fs::write(&src, sample_wav()).unwrap();
+    let dst = dir.join("out.wav");
+    let resp = state.handle(&post("/api/transcode", json!({
+        "input": src.to_str().unwrap(), "output": dst.to_str().unwrap(), "args": ["-c", "copy"]
+    })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    let b = body_json(&resp);
+    assert_eq!(b["kind"], "transcoded");
+    assert!(std::fs::metadata(&dst).unwrap().len() > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

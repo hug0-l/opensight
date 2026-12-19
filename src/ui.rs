@@ -272,6 +272,10 @@ impl UiState {
                 "POST" => Self::api_hdr(&req.body),
                 _ => method_not_allowed("POST"),
             },
+            "/api/transcode" => match method.as_str() {
+                "POST" => Self::api_transcode(&req.body),
+                _ => method_not_allowed("POST"),
+            },
             other => Response::error(404, format!("not found: {other}")),
         }
     }
@@ -334,6 +338,46 @@ impl UiState {
                 rgb[i] = f;
             }
             hdr_report(transfer, rgb).map_err(ApiError::bad_request)
+        })();
+        api_result(result)
+    }
+
+    /// `POST /api/transcode` `{"input","output","args"?:["..."]}` — remux/convert via the
+    /// optional FFmpeg bridge (external process; never linked).
+    fn api_transcode(body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            let input = v
+                .get("input")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::bad_request("missing or non-string \"input\""))?;
+            let output = v
+                .get("output")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::bad_request("missing or non-string \"output\""))?;
+            if input.trim().is_empty() || output.trim().is_empty() {
+                return Err(ApiError::bad_request("\"input\" and \"output\" must be non-empty"));
+            }
+            let args: Vec<String> = match v.get("args") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for (i, item) in items.iter().enumerate() {
+                        let s = item
+                            .as_str()
+                            .ok_or_else(|| ApiError::bad_request(format!("\"args[{i}]\" must be a string")))?;
+                        out.push(s.to_string());
+                    }
+                    out
+                }
+                _ => return Err(ApiError::bad_request("\"args\" must be an array of strings")),
+            };
+            if !std::path::Path::new(input).is_file() {
+                return Err(ApiError::new(404, format!("input file not found: {input}")));
+            }
+            crate::ffmpeg::transcode(input, output, &args)
+                .map_err(|e| ApiError::new(422, e))?;
+            Ok(json!({"kind": "transcoded", "input": input, "output": output, "args": args}))
         })();
         api_result(result)
     }
