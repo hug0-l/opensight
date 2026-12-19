@@ -69,6 +69,16 @@ impl Default for ToneMapConfig {
     }
 }
 
+/// HLG system gamma for a given display peak luminance (nits), matching the recovered
+/// CPU code formula `1.2 + 0.42 * log10(Lw / 1000)` (evidence/switch-runtime-constants.md).
+/// Non-positive / non-finite peaks fall back to the reference 1.2.
+pub fn hlg_system_gamma(display_peak_nits: f32) -> f32 {
+    if !display_peak_nits.is_finite() || display_peak_nits <= 0.0 {
+        return 1.2;
+    }
+    (1.2 + 0.42 * (display_peak_nits as f64 / 1000.0).log10()) as f32
+}
+
 #[inline]
 fn clamp01(x: f64) -> f64 {
     if x.is_nan() {
@@ -390,7 +400,16 @@ mod tests {
 
     #[test]
     fn hlg_ootf_neutral_gray_and_peak_scaling() {
-        // 0.2627 + 0.6780 + 0.0593 = 1.0000
+        #[test]
+    fn hlg_system_gamma_matches_recovered_formula() {
+        assert!((hlg_system_gamma(1000.0) - 1.2).abs() < 1e-6);
+        assert!((hlg_system_gamma(4000.0) - (1.2 + 0.42 * 4.0f64.log10() as f32)).abs() < 1e-5);
+        assert!((hlg_system_gamma(100.0) - (1.2 + 0.42 * 0.1f32.log10())).abs() < 1e-5);
+        assert_eq!(hlg_system_gamma(0.0), 1.2);
+        assert_eq!(hlg_system_gamma(f32::NAN), 1.2);
+    }
+
+    // 0.2627 + 0.6780 + 0.0593 = 1.0000
         assert!((BT2020_LUMA.iter().sum::<f64>() - 1.0).abs() < 1e-3);
 
         // Neutral scene: display = peak * s^gamma.
