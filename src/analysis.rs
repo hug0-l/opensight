@@ -74,6 +74,8 @@ pub enum MediaProbe {
     Image(image::ImageInfo),
     Mxf(crate::mxf::MxfInfo),
     Gxf(crate::gxf::GxfInfo),
+    MpegPs(crate::mpegps::MpegPsInfo),
+    Asf(crate::asf::AsfInfo),
 }
 
 impl MediaProbe {
@@ -87,6 +89,8 @@ impl MediaProbe {
             MediaProbe::Image(img) => img.format,
             MediaProbe::Mxf(_) => "MXF",
             MediaProbe::Gxf(_) => "GXF",
+            MediaProbe::MpegPs(_) => "MPEG-PS",
+            MediaProbe::Asf(_) => "ASF",
         }
     }
 
@@ -101,6 +105,7 @@ impl MediaProbe {
             MediaProbe::Ebml(e) => Some(e.subtitle_tracks),
             MediaProbe::Image(_) => None,
             MediaProbe::Mxf(_) | MediaProbe::Gxf(_) => Some(0),
+            MediaProbe::MpegPs(_) | MediaProbe::Asf(_) => Some(0),
         }
     }
 
@@ -115,6 +120,8 @@ impl MediaProbe {
             MediaProbe::Image(_) => None,
             MediaProbe::Mxf(m) => Some(m.audio_track_count()),
             MediaProbe::Gxf(g) => Some(g.audio_tracks),
+            MediaProbe::MpegPs(p) => Some(p.audio_streams),
+            MediaProbe::Asf(a) => Some(a.audio_streams),
         }
     }
 }
@@ -135,6 +142,12 @@ pub fn probe_media(bytes: &[u8]) -> Option<MediaProbe> {
     }
     if let Ok(info) = ebml::probe_ebml(bytes) {
         return Some(MediaProbe::Ebml(info));
+    }
+    if let Ok(info) = crate::mpegps::probe_mpegps(bytes) {
+        return Some(MediaProbe::MpegPs(info));
+    }
+    if let Ok(info) = crate::asf::probe_asf(bytes) {
+        return Some(MediaProbe::Asf(info));
     }
     if let Ok(info) = crate::mxf::probe_mxf(bytes) {
         return Some(MediaProbe::Mxf(info));
@@ -397,6 +410,36 @@ impl AnalysisProvider for ContainerSanityProvider {
                 }
                 if !g.has_eos {
                     out.push(Finding::warning("gxf-no-eos", "GXF: no EOS packet found (possibly truncated stream)"));
+                }
+            }
+            MediaProbe::MpegPs(p) => {
+                out.push(Finding::info(
+                    "container-ok",
+                    format!(
+                        "MPEG-PS: {} pack header(s), {} PES packet(s), {} video / {} audio stream(s), {} payload byte(s)",
+                        p.pack_headers, p.pes_packets, p.video_streams, p.audio_streams, p.stream_payload_bytes
+                    ),
+                ));
+                if p.video_streams + p.audio_streams == 0 {
+                    out.push(Finding::warning("ps-no-streams", "MPEG-PS: no audio or video PES streams found"));
+                }
+                if p.pack_headers > 0 && p.pes_packets == 0 {
+                    out.push(Finding::warning("ps-no-pes", "MPEG-PS: pack headers present but no PES packets"));
+                }
+            }
+            MediaProbe::Asf(a) => {
+                out.push(Finding::info(
+                    "container-ok",
+                    format!(
+                        "ASF: {} video / {} audio stream(s), {} ms, max bitrate {} bit/s",
+                        a.video_streams, a.audio_streams, a.duration_millis, a.max_bitrate
+                    ),
+                ));
+                if a.video_streams + a.audio_streams == 0 {
+                    out.push(Finding::warning("asf-no-streams", "ASF: header declares no audio or video streams"));
+                }
+                if a.data_object_offset.is_none() {
+                    out.push(Finding::warning("asf-no-data-object", "ASF: no Data Object found after Header Object"));
                 }
             }
             MediaProbe::Image(img) => {

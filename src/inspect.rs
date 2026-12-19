@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::analysis::{AnalysisContext, AnalysisEngine};
 use crate::hdr::{self, ToneMapConfig};
-use crate::{avi, ebml, gxf, image, mpegts, mp4, mxf, wav};
+use crate::{asf, avi, ebml, gxf, image, mpegps, mpegts, mp4, mxf, wav};
 
 fn file_name(path: &str) -> &str {
     std::path::Path::new(path)
@@ -139,6 +139,60 @@ pub fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
             "video track count": info.video_tracks,
             "audio track count": info.audio_tracks,
             "subtitle track count": info.subtitle_tracks,
+        }));
+    }
+    if let Ok(info) = mpegps::probe_mpegps(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "MPEG-PS",
+            "path": path,
+            "file name": file_name(path),
+            "size": bytes.len(),
+            "pack headers": info.pack_headers,
+            "system headers": info.system_headers,
+            "program stream maps": info.program_stream_maps,
+            "PES packets": info.pes_packets,
+            "padding packets": info.padding_packets,
+            "mux rate": info.mux_rate,
+            "stream payload bytes": info.stream_payload_bytes,
+            "video payload bytes": info.video_payload_bytes,
+            "audio payload bytes": info.audio_payload_bytes,
+            "video track count": info.video_streams,
+            "audio track count": info.audio_streams,
+            "subtitle track count": 0,
+            "stream counts": info.stream_counts.iter().map(|(id, n)| json!({"streamId": format!("0x{id:02X}"), "packets": n})).collect::<Vec<_>>(),
+        }));
+    }
+    if let Ok(info) = asf::probe_asf(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "ASF",
+            "path": path,
+            "file name": file_name(path),
+            "size": bytes.len(),
+            "header size": info.header_size,
+            "header objects": info.header_objects,
+            "file size": info.file_size,
+            "creation date": info.creation_date,
+            "data packets": info.data_packets_count,
+            "play duration (100ns)": info.play_duration_100ns,
+            "send duration (100ns)": info.send_duration_100ns,
+            "preroll (ms)": info.preroll_ms,
+            "estimated duration": info.duration_millis,
+            "flags": info.flags,
+            "min packet size": info.min_packet_size,
+            "max packet size": info.max_packet_size,
+            "max bitrate": info.max_bitrate,
+            "video track count": info.video_streams,
+            "audio track count": info.audio_streams,
+            "subtitle track count": 0,
+            "other streams": info.other_streams,
+            "header extension": info.has_header_extension,
+            "data object offset": info.data_object_offset,
+            "video": { "width": info.video_width, "height": info.video_height },
+            "audio": {
+                "channels": info.audio_channels,
+                "sampleRate": info.audio_sample_rate,
+                "bitsPerSample": info.audio_bits_per_sample,
+            },
         }));
     }
     if let Ok(info) = mxf::probe_mxf(bytes) {

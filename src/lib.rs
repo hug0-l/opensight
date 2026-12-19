@@ -11,6 +11,8 @@ pub mod inspect;
 pub mod itunes;
 pub mod itunes_build;
 pub mod loudness;
+pub mod asf;
+pub mod mpegps;
 pub mod mpegts;
 pub mod mp4;
 pub mod mxf;
