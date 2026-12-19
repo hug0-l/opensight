@@ -8,11 +8,37 @@ converter (Windows x64 first, portable core).
 - Clean-room rules: `../cleanroom-spec/01-methodology.md`; decisions: `../cleanroom-spec/96-unknowns-register.md`
 
 ## Status
-- [x] `opensight-engine` crate: Engine plain-text command dispatcher (spec 20 §9.1), WebSocket server, URI dispatch (SW-03), analysis providers (SW-04), HDR tone-map module, WAV trim + tests
+- [x] `opensight-engine` crate: Engine plain-text command dispatcher (spec 20 §9.1), WebSocket server (text + binary frames), URI dispatch and URL→XML task conversion/dispatch (SW-03), analysis providers (SW-04), HDR tone-map module, WAV trim + tests
 - [x] optional runtime FFmpeg/FFprobe bridge (`ffprobe` / `frame` CLI; env overrides `OPENSIGHT_FFMPEG`, `OPENSIGHT_FFPROBE`; never a static GPL link)
 - [x] embedded Web GUI (`opensight ui <port> [file]`): layout-aligned shell — 9-menu top bar, Welcome/Recent Media screen, centre player stage with real `<video controls>` / `<audio controls>` media from `GET /api/media` (HTTP Range 206), `<img>` previews and FFmpeg `/api/frame` fallback thumbnails, transport/scrubber/jump/loop wired to the media element, live WebAudio `AnalyserNode` meters and scopes (oscilloscope while playing; frame-derived Luma/Vector/Parade when paused), right Inspector with `Container · Video · Audio · Subtitles · Time · Flags` tabs and an `Inspect | Edit` toggle, bottom dock with `Analysis` (Conflicts + `N issue(s) found`), `Scopes`, `Meters`, `Time`, `Export` (`copy` / `mp4-h264-aac` / `webm-vp9-opus` form → `POST /api/transcode` with job list), `HDR Calculator` and `Engine Console`, and a `localStorage` Preferences dialog for playback/overlay/export defaults. Assets in `ui/` compiled into the binary, loopback-only std HTTP server, no external requests
 - [ ] native demux/decode for additional open containers; MP4 `colr` colour metadata (primaries/transfer/matrix/range), AVI video fourcc + audio stream formats and MP4 audio/subtitle sample entries are parsed, while bit depth/chroma from bitstream headers, GOP structure, chapters, timecode tracks and per-frame flags are not parsed by the native probes yet
 - [ ] full editable-field matrix beyond the Engine session crop/display size (Video ▸ `Engine Session Edit`); native reverse playback/decode parity and conformance S-01..S-34, W-31..W-33
+
+## URI tasks and binary WebSocket frames
+
+- **URL → XML task (SW-03)** — `opensight_engine::uri::to_xml_task(uri)` converts
+  `switch://open?...`, `switch://close?...`, `switch://server?...` and
+  `switch://license?...` / `switch-license://<payload>` into the native task schema
+  `<open file="..." jumptotime="..." jumptotimecode="..." timecodesource="..." jumptoframe="..."/>`,
+  `<close file="..."/>`, `<server port="..." file="..."/>` and `<license serialNumber="..."/>`.
+  Scheme and verb are case-insensitive (a `/` suffix on the verb is dropped), query keys are
+  lowercased, values are percent-decoded, known attributes are emitted in canonical order with
+  XML-escaped values, and unknown schemes/verbs or invalid/missing required attributes return
+  `None`. `switch-license://<payload>` uses the payload as `serialNumber` when no query is
+  present; with a query, `serialNumber` comes from the `serialNumber` parameter.
+- **Task dispatch** — `opensight_engine::uri::dispatch_task(&mut engine, uri)` maps tasks onto
+  existing Engine behaviour: `open` opens the document in the Engine (`Engine::open_document`;
+  jump attributes are carried in the XML but the Engine has no seek state), `close` sends
+  `close window`, `server` sends `start server <port> <file>`, and `license` sends
+  `license set <serialNumber>` (the Engine replies with its deprecated-license error when a
+  document is open and is silent otherwise). Invalid URIs return `Err`.
+- **CLI** — `opensight uri <uri>` adds an `"xml"` field when the URI maps to a task;
+  `opensight task <uri>` converts and dispatches on a fresh Engine and prints
+  `{"xml": "...", "replies": ["<Engine JSON reply>", ...]}` (exit `3` for invalid tasks).
+- **Binary WebSocket (SW-01)** — incoming binary frames (opcode `0x2`) are accepted and ignored
+  (connection stays open, no reply). Outgoing video frame payloads use
+  `ws::encode_video_frame(frame_number, image_bytes)` → `[0x01][BE32 frame_number][00 00 00][image bytes]`
+  and `ws::write_binary_frame(stream, payload)` sends them as an unmasked binary frame.
 
 ## Web GUI
 
@@ -144,3 +170,5 @@ port/usage, `2` unreadable warm-up file, `3` malformed media, `6` port already b
     cargo run --bin opensight -- ffprobe <file>               # FFmpeg bridge JSON (optional install)
     cargo run --bin opensight -- frame <in> <out.png> [secs]  # extract one frame
     cargo run --bin opensight -- transcode <in> <out> [ffmpeg args...] # convert/remux via FFmpeg bridge
+    cargo run --bin opensight -- uri "switch://open?file=clip.mp4"      # action JSON + task xml
+    cargo run --bin opensight -- task "switch://server?port=8765&file=clip.mp4" # XML task + Engine replies

@@ -51,22 +51,28 @@ fn read_server_frame(s: &mut TcpStream) -> (u8, String) {
     (op, String::from_utf8_lossy(&payload).into_owned())
 }
 
-fn send_client_text(s: &mut TcpStream, text: &str) {
-    let payload = text.as_bytes();
+fn send_client_frame(s: &mut TcpStream, opcode: u8, payload: &[u8]) {
     let mask = [0x12u8, 0x34, 0x56, 0x78];
-    let mut frame = vec![0x81u8]; // FIN + text
+    let mut frame = vec![0x80u8 | (opcode & 0x0F)]; // FIN + opcode
     let n = payload.len();
     if n < 126 {
         frame.push(0x80 | n as u8);
-    } else {
+    } else if n <= u16::MAX as usize {
         frame.push(0x80 | 126);
         frame.extend_from_slice(&(n as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(n as u64).to_be_bytes());
     }
     frame.extend_from_slice(&mask);
     for (i, b) in payload.iter().enumerate() {
         frame.push(b ^ mask[i & 3]);
     }
     s.write_all(&frame).unwrap();
+}
+
+fn send_client_text(s: &mut TcpStream, text: &str) {
+    send_client_frame(s, 0x1, text.as_bytes());
 }
 
 fn handshake(port: u16) -> TcpStream {
@@ -130,6 +136,46 @@ fn websocket_supports_two_concurrent_clients() {
     let (_, ta2) = read_server_frame(&mut a);
     assert_eq!(serde_json::from_str::<serde_json::Value>(&tb2).unwrap()["kind"], "version");
     assert_eq!(serde_json::from_str::<serde_json::Value>(&ta2).unwrap()["kind"], "video properties");
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn websocket_accepts_and_ignores_incoming_binary_frames() {
+    let port = free_port();
+    let mut file = std::env::temp_dir();
+    file.push(format!("opensight_wsbin_{}.mp4", std::process::id()));
+    std::fs::write(&file, sample_mp4()).unwrap();
+    let mut child = spawn_server(port, &file);
+    let mut stream = handshake(port);
+
+    // Native layout [0x01][BE32 frame][00 00 00][image bytes] as an incoming client frame.
+    let payload = opensight_engine::ws::encode_video_frame(0x01020304, &[0xAA, 0xBB, 0xCC]);
+    assert_eq!(
+        payload,
+        vec![0x01, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC]
+    );
+    send_client_frame(&mut stream, 0x2, &payload);
+    // Large binary frame (extended length) and empty binary frame are also ignored.
+    send_client_frame(&mut stream, 0x2, &vec![0x5A; 300]);
+    send_client_frame(&mut stream, 0x2, &[]);
+
+    // No reply/close is produced for binary frames; the next frame is the text reply.
+    send_client_text(&mut stream, "version");
+    let (op, txt) = read_server_frame(&mut stream);
+    assert_eq!(op, 0x1);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&txt).unwrap()["kind"], "version");
+
+    // Connection remains healthy for more commands.
+    send_client_text(&mut stream, "inspect container");
+    let (op, txt) = read_server_frame(&mut stream);
+    assert_eq!(op, 0x1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&txt).unwrap()["kind"],
+        "container properties"
+    );
+
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_file(&file);

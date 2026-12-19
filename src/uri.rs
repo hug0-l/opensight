@@ -1,9 +1,16 @@
-//! SW-03 URL handling decision.
+//! SW-03 URL handling: action parsing plus URL -> XML task conversion and dispatch.
 //!
-//! Clean-room choice: no XML task schema. Accept
-//! - `switch://open?file=<urlencoded path>` -> [`UriAction::Open`] with the decoded path;
-//! - `switch-license://…` -> [`UriAction::License`] (opens OpenSight's own licence UI);
-//! - anything else -> [`UriAction::Unknown`], which callers ignore harmlessly.
+//! [`parse_uri`] keeps the small CLI action model (`open` / `license` / `unknown`).
+//! [`to_xml_task`] implements the native-compatible XML task schema:
+//! - `switch://open?...`    -> `<open file="..." .../>`
+//! - `switch://close?...`   -> `<close file="..."/>`
+//! - `switch://server?...`  -> `<server port="..." file="..."/>`
+//! - `switch://license?...` / `switch-license://<payload>` -> `<license serialNumber="..."/>`
+//!
+//! Query parameter names are lowercased (values are percent-decoded, case preserved),
+//! known schema attributes are emitted in canonical order, and attribute values are
+//! XML-escaped. Unknown schemes/verbs or invalid/missing required attributes yield `None`.
+use crate::Engine;
 use serde_json::{json, Value};
 
 pub const OPEN_PREFIX: &str = "switch://";
@@ -108,6 +115,228 @@ pub fn dispatch(uri: &str) -> UriAction {
     parse_uri(uri)
 }
 
+// ---- SW-03: URL -> XML task schema -------------------------------------------
+
+/// One parsed XML task: root element name and ordered attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct XmlTask {
+    root: &'static str,
+    attributes: Vec<(String, String)>,
+}
+
+impl XmlTask {
+    fn attr(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn to_xml(&self) -> String {
+        let mut out = String::new();
+        out.push('<');
+        out.push_str(self.root);
+        for (name, value) in &self.attributes {
+            out.push(' ');
+            out.push_str(name);
+            out.push_str("=\"");
+            out.push_str(&xml_escape_attr(value));
+            out.push('"');
+        }
+        out.push_str("/>");
+        out
+    }
+}
+
+/// Escape a value for use inside a double-quoted XML attribute.
+fn xml_escape_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Parse a URL query into percent-decoded `(lowercased key, value)` pairs.
+/// Keys are lowercased like the original URL parser; values keep their case.
+/// A later duplicate key replaces the earlier value; pairs without `=` are skipped.
+fn parse_query_pairs(query: &str) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let key = percent_decode(key).to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let value = percent_decode(value);
+        if let Some(existing) = pairs.iter_mut().find(|(k, _)| *k == key) {
+            existing.1 = value;
+        } else {
+            pairs.push((key, value));
+        }
+    }
+    pairs
+}
+
+fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+}
+
+fn required_value(pairs: &[(String, String)], key: &str) -> Option<String> {
+    query_value(pairs, key)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn valid_port(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u16>().is_ok()
+}
+
+fn valid_double(value: &str) -> bool {
+    value.parse::<f64>().map(|v| v.is_finite()).unwrap_or(false)
+}
+
+fn valid_int(value: &str) -> bool {
+    value.parse::<i64>().is_ok()
+}
+
+fn parse_xml_task(uri: &str) -> Option<XmlTask> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with(LICENSE_PREFIX) {
+        return parse_license_scheme(&trimmed[LICENSE_PREFIX.len()..]);
+    }
+    if !lower.starts_with(OPEN_PREFIX) {
+        return None;
+    }
+    let rest = &trimmed[OPEN_PREFIX.len()..];
+    let (verb_raw, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let verb_lower = verb_raw.to_ascii_lowercase();
+    // Native URL parser erases from the first '/' in the command (trailing path/slash).
+    let verb = verb_lower.split('/').next().unwrap_or("");
+    let pairs = parse_query_pairs(query);
+    match verb {
+        "open" => {
+            let file = required_value(&pairs, "file")?;
+            let mut attributes = vec![("file".to_string(), file)];
+            for key in ["jumptotime", "jumptotimecode", "timecodesource", "jumptoframe"] {
+                let Some(value) = query_value(&pairs, key) else {
+                    continue;
+                };
+                if value.is_empty() {
+                    continue;
+                }
+                match key {
+                    "jumptotime" if !valid_double(value) => return None,
+                    "jumptoframe" if !valid_int(value) => return None,
+                    _ => {}
+                }
+                attributes.push((key.to_string(), value.to_string()));
+            }
+            Some(XmlTask { root: "open", attributes })
+        }
+        "close" => {
+            let file = required_value(&pairs, "file")?;
+            Some(XmlTask {
+                root: "close",
+                attributes: vec![("file".to_string(), file)],
+            })
+        }
+        "server" => {
+            let port = required_value(&pairs, "port")?;
+            if !valid_port(&port) {
+                return None;
+            }
+            let file = required_value(&pairs, "file")?;
+            Some(XmlTask {
+                root: "server",
+                attributes: vec![("port".to_string(), port), ("file".to_string(), file)],
+            })
+        }
+        "license" => {
+            // URL keys are lowercased; the task schema attribute is camelCase.
+            let serial = required_value(&pairs, "serialnumber")?;
+            Some(XmlTask {
+                root: "license",
+                attributes: vec![("serialNumber".to_string(), serial)],
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_license_scheme(rest: &str) -> Option<XmlTask> {
+    let (payload_part, query) = rest.split_once('?').map_or((rest, None), |(p, q)| (p, Some(q)));
+    let serial = match query {
+        Some(q) => required_value(&parse_query_pairs(q), "serialnumber")?,
+        None => percent_decode(payload_part),
+    };
+    if serial.is_empty() {
+        return None;
+    }
+    Some(XmlTask {
+        root: "license",
+        attributes: vec![("serialNumber".to_string(), serial)],
+    })
+}
+
+/// Convert a `switch://` or `switch-license://` URL into the SW-03 XML task schema.
+/// Returns `None` for unknown schemes/verbs or invalid/missing required attributes.
+pub fn to_xml_task(uri: &str) -> Option<String> {
+    parse_xml_task(uri).map(|task| task.to_xml())
+}
+
+/// Parse `uri` as an XML task and dispatch it onto `engine`, mapping onto existing
+/// Engine text commands where they exist:
+/// - `open`    -> opens the document in the engine (`Engine::open_document`);
+/// - `close`   -> `close window`;
+/// - `server`  -> `start server <port> <file>`;
+/// - `license` -> `license set <serialNumber>`.
+///
+/// Returns the Engine's JSON reply strings (possibly empty), or an error string
+/// when the URI does not describe a valid task.
+pub fn dispatch_task(engine: &mut Engine, uri: &str) -> Result<Vec<String>, String> {
+    let task = parse_xml_task(uri).ok_or_else(|| "unsupported URI or invalid task".to_string())?;
+    match task.root {
+        "open" => {
+            let file = task
+                .attr("file")
+                .ok_or_else(|| "missing file attribute".to_string())?;
+            engine.set_document(Engine::open_document(file));
+            Ok(Vec::new())
+        }
+        "close" => Ok(engine.handle_text("close window")),
+        "server" => {
+            let port = task
+                .attr("port")
+                .ok_or_else(|| "missing port attribute".to_string())?;
+            let file = task
+                .attr("file")
+                .ok_or_else(|| "missing file attribute".to_string())?;
+            Ok(engine.handle_text(&format!("start server {port} {file}")))
+        }
+        "license" => {
+            let serial = task
+                .attr("serialNumber")
+                .ok_or_else(|| "missing serialNumber attribute".to_string())?;
+            Ok(engine.handle_text(&format!("license set {serial}")))
+        }
+        _ => Err("unsupported".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +401,124 @@ mod tests {
         assert_eq!(UriAction::Open { file: String::new() }.action_name(), "open");
         assert_eq!(UriAction::License.action_name(), "license");
         assert_eq!(UriAction::Unknown.action_name(), "unknown");
+    }
+
+    #[test]
+    fn xml_task_open_close_server_license() {
+        assert_eq!(
+            to_xml_task("switch://open?file=C%3A%5CMedia%5Cclip%201.mp4").as_deref(),
+            Some(r#"<open file="C:\Media\clip 1.mp4"/>"#)
+        );
+        assert_eq!(
+            to_xml_task("switch://open?file=clip.mov&jumptotime=12.5&jumptotimecode=01%3A00%3A00%3A00&timecodesource=Media&jumptoframe=300").as_deref(),
+            Some(r#"<open file="clip.mov" jumptotime="12.5" jumptotimecode="01:00:00:00" timecodesource="Media" jumptoframe="300"/>"#)
+        );
+        assert_eq!(
+            to_xml_task("switch://close?file=%2Ftmp%2Fa.mov").as_deref(),
+            Some(r#"<close file="/tmp/a.mov"/>"#)
+        );
+        assert_eq!(
+            to_xml_task("switch://server?file=C%3A%5Cmedia%5Cclip.mp4&port=8765").as_deref(),
+            Some(r#"<server port="8765" file="C:\media\clip.mp4"/>"#)
+        );
+        assert_eq!(
+            to_xml_task("switch-license://activate").as_deref(),
+            Some(r#"<license serialNumber="activate"/>"#)
+        );
+        assert_eq!(
+            to_xml_task("switch://license?serialNumber=ABC-123").as_deref(),
+            Some(r#"<license serialNumber="ABC-123"/>"#)
+        );
+    }
+
+    #[test]
+    fn xml_task_lowercases_attribute_names_and_escapes_values() {
+        assert_eq!(
+            to_xml_task("SWITCH://OPEN?FILE=Clip.MP4&JUMPTOTIME=1.5&TimecodeSource=Media&UNKNOWN=ignored").as_deref(),
+            Some(r#"<open file="Clip.MP4" jumptotime="1.5" timecodesource="Media"/>"#)
+        );
+        assert_eq!(
+            to_xml_task("switch://open?file=A%26B%22C%3CD%3EE%27F.mp4").as_deref(),
+            Some(r#"<open file="A&amp;B&quot;C&lt;D&gt;E&apos;F.mp4"/>"#)
+        );
+        // trailing slash / path after the verb is removed, case-insensitive scheme
+        assert_eq!(
+            to_xml_task("  SWITCH://Open/extra?file=a.mp4  ").as_deref(),
+            Some(r#"<open file="a.mp4"/>"#)
+        );
+        assert_eq!(
+            to_xml_task("SWITCH-LICENSE://Ser%20123").as_deref(),
+            Some(r#"<license serialNumber="Ser 123"/>"#)
+        );
+        assert_eq!(
+            to_xml_task("switch-license://ignored?serialNumber=Q%26R").as_deref(),
+            Some(r#"<license serialNumber="Q&amp;R"/>"#)
+        );
+    }
+
+    #[test]
+    fn xml_task_invalid_scheme_verb_and_attributes_are_none() {
+        for bad in [
+            "",
+            "   ",
+            "https://example.com/open?file=x",
+            "switch://other?file=x",
+            "switch://open",
+            "switch://open?file=",
+            "switch://open?other=1",
+            "switch://open?file=x&jumptotime=abc",
+            "switch://open?file=x&jumptoframe=abc",
+            "switch://close",
+            "switch://close?file=",
+            "switch://server?port=8765",
+            "switch://server?file=x",
+            "switch://server?port=abc&file=x",
+            "switch://server?port=70000&file=x",
+            "switch://license",
+            "switch://license?serialNumber=",
+            "switch-license://",
+            "switch-license://activate?topic=x",
+            "not a uri",
+        ] {
+            assert_eq!(to_xml_task(bad), None, "input: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn dispatch_task_maps_to_engine() {
+        let mut eng = Engine::new();
+        // license without a document is silent in the Engine
+        assert_eq!(dispatch_task(&mut eng, "switch-license://activate"), Ok(Vec::new()));
+
+        assert_eq!(
+            dispatch_task(&mut eng, "switch://open?file=C%3A%5Cmedia%5Cclip.mp4"),
+            Ok(Vec::new())
+        );
+        assert_eq!(eng.document().map(|d| d.path.as_str()), Some("C:\\media\\clip.mp4"));
+
+        // with a document open the Engine's deprecated `license set` reply is returned
+        let replies = dispatch_task(&mut eng, "switch-license://activate").unwrap();
+        assert_eq!(replies.len(), 1);
+        let v: Value = serde_json::from_str(&replies[0]).unwrap();
+        assert_eq!(v["kind"], "error");
+        assert_eq!(v["command"], "license set");
+
+        // server task maps to `start server <port> <file>`
+        assert_eq!(
+            dispatch_task(&mut eng, "switch://server?port=8765&file=C%3A%5Cmedia%5Cclip.mp4"),
+            Ok(Vec::new())
+        );
+        assert_eq!(eng.server_port(), Some(8765));
+        let replies = dispatch_task(&mut eng, "switch://server?port=8765&file=other.mp4").unwrap();
+        let v: Value = serde_json::from_str(&replies[0]).unwrap();
+        assert_eq!(v["kind"], "error");
+        assert_eq!(v["command"], "start server");
+
+        // close task maps to `close window`
+        assert_eq!(dispatch_task(&mut eng, "switch://close?file=clip.mp4"), Ok(Vec::new()));
+        assert!(eng.document().is_none());
+        assert_eq!(eng.server_port(), None);
+
+        assert!(dispatch_task(&mut eng, "https://example.com").is_err());
     }
 }

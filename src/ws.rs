@@ -1,4 +1,6 @@
-//! Minimal std-only WebSocket server (RFC 6455, text frames) for the OpenSight Engine.
+//! Minimal std-only WebSocket server (RFC 6455, text + binary frames) for the OpenSight Engine.
+//! Incoming binary frames are accepted and ignored (native semantics); outgoing video frames
+//! use [`encode_video_frame`] + [`write_binary_frame`].
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -159,6 +161,22 @@ pub fn write_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Re
     stream.flush()
 }
 
+/// Encode one outgoing video binary-frame payload (native SW-01 layout):
+/// `[0x01][frame_number BE32][0x00, 0x00, 0x00][image bytes]` (total N+8 bytes).
+pub fn encode_video_frame(frame_number: u32, image_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(image_bytes.len() + 8);
+    out.push(0x01);
+    out.extend_from_slice(&frame_number.to_be_bytes());
+    out.extend_from_slice(&[0x00, 0x00, 0x00]);
+    out.extend_from_slice(image_bytes);
+    out
+}
+
+/// Send one binary WebSocket frame (opcode 0x2, server → client, unmasked).
+pub fn write_binary_frame(stream: &mut TcpStream, payload: &[u8]) -> io::Result<()> {
+    write_frame(stream, 0x2, payload)
+}
+
 /// Handle one client connection: upgrade, then answer text frames via Engine::handle_text.
 pub fn handle_connection(stream: &mut TcpStream, engine: &mut Engine) -> io::Result<()> {
     if !upgrade(stream)? {
@@ -183,6 +201,8 @@ pub fn handle_connection(stream: &mut TcpStream, engine: &mut Engine) -> io::Res
             0x9 => {
                 write_frame(stream, 0xA, &payload)?;
             }
+            // Incoming binary frames are accepted and ignored (no reply, connection stays open).
+            0x2 => {}
             _ => {}
         }
     }
@@ -242,6 +262,8 @@ pub fn handle_connection_locked(stream: &mut TcpStream, engine: &Mutex<Engine>) 
             0x9 => {
                 write_frame(stream, 0xA, &payload)?;
             }
+            // Incoming binary frames are accepted and ignored (no reply, connection stays open).
+            0x2 => {}
             _ => {}
         }
     }
@@ -262,4 +284,69 @@ pub fn serve_shared(engine: Arc<Mutex<Engine>>, listener: TcpListener) -> io::Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_video_frame_exact_layout() {
+        let out = encode_video_frame(0x01020304, &[0xAA, 0xBB, 0xCC]);
+        assert_eq!(
+            out,
+            vec![0x01, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC]
+        );
+        assert_eq!(out.len(), 3 + 8);
+
+        // zero frame number, empty image: just the 8-byte header
+        assert_eq!(encode_video_frame(0, &[]), vec![0x01, 0, 0, 0, 0, 0, 0, 0]);
+
+        // upper bound frame number is big-endian and truncated to 32 bits
+        let max = encode_video_frame(u32::MAX, &[0x7F]);
+        assert_eq!(&max[..8], &[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00]);
+        assert_eq!(max[8], 0x7F);
+
+        // 300-byte payload keeps the exact header and total length N+8
+        let image = vec![0x5A; 300];
+        let big = encode_video_frame(300, &image);
+        assert_eq!(big.len(), 300 + 8);
+        assert_eq!(&big[..8], &[0x01, 0x00, 0x00, 0x01, 0x2C, 0x00, 0x00, 0x00]);
+        assert_eq!(&big[8..], &image[..]);
+    }
+
+    #[test]
+    fn write_binary_frame_roundtrip_over_tcp() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = encode_video_frame(42, &[1, 2, 3, 4, 5]);
+        let expected = payload.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            write_binary_frame(&mut stream, &expected).unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (opcode, got) = read_frame(&mut client).unwrap();
+        server.join().unwrap();
+        assert_eq!(opcode, 0x2);
+        assert_eq!(got, payload);
+    }
+
+    #[test]
+    fn write_binary_frame_roundtrip_with_extended_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = encode_video_frame(7, &vec![0x3C; 300]);
+        let expected = payload.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            write_binary_frame(&mut stream, &expected).unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (opcode, got) = read_frame(&mut client).unwrap();
+        server.join().unwrap();
+        assert_eq!(opcode, 0x2);
+        assert_eq!(got.len(), 308);
+        assert_eq!(got, payload);
+    }
 }

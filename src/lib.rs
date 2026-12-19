@@ -22,4 +22,4 @@ pub use ebml::{probe_ebml, MkvInfo};
 pub use engine::{Captions, Document, Engine, LicenseInfo, Track, VideoProps};
 pub use image::{probe_image, ImageInfo};
 pub use mp4::{probe_mp4, Mp4Info};
-pub use uri::{dispatch, parse_uri, percent_decode, UriAction};
+pub use uri::{dispatch, dispatch_task, parse_uri, percent_decode, to_xml_task, UriAction};

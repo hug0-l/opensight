@@ -42,8 +42,33 @@ fn cmd_analyze(path: &str) -> ExitCode {
 
 fn cmd_uri(uri: &str) -> ExitCode {
     let action = uri::dispatch(uri);
-    println!("{}", serde_json::to_string_pretty(&action.to_json()).unwrap_or_default());
+    let mut out = action.to_json();
+    if let Some(xml) = uri::to_xml_task(uri) {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("xml".to_string(), json!(xml));
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     ExitCode::SUCCESS
+}
+
+fn cmd_task(uri: &str) -> ExitCode {
+    let Some(xml) = uri::to_xml_task(uri) else {
+        eprintln!("opensight: unsupported URI or invalid task: {uri}");
+        return ExitCode::from(3);
+    };
+    let mut eng = Engine::new();
+    match uri::dispatch_task(&mut eng, uri) {
+        Ok(replies) => {
+            let out = json!({ "xml": xml, "replies": replies });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("opensight: {e}");
+            ExitCode::from(3)
+        }
+    }
 }
 
 fn cmd_hdr(mode: &str, r: &str, g: &str, b: &str) -> ExitCode {
@@ -217,7 +242,8 @@ fn usage() {
     eprintln!("usage:");
     eprintln!("  opensight inspect <file>                 probe MP4/MOV, WAV or MPEG-TS as JSON");
     eprintln!("  opensight analyze <file>                 run analysis providers and print findings JSON");
-    eprintln!("  opensight uri <uri>                      parse switch:// / switch-license:// URI as JSON");
+    eprintln!("  opensight uri <uri>                      parse switch:// / switch-license:// URI as JSON (with task xml)");
+    eprintln!("  opensight task <uri>                     convert URI to XML task and dispatch onto a fresh Engine as JSON");
     eprintln!("  opensight hdr <pq|hlg> <r> <g> <b>       tone-map encoded RGB (0..1) to SDR BT.709 as JSON");
     eprintln!("  opensight ffprobe <file>                 ffprobe JSON bridge (optional FFmpeg install)");
     eprintln!("  opensight frame <in> <out.png> [at_secs] extract one frame via the FFmpeg bridge");
@@ -252,6 +278,13 @@ fn main() -> ExitCode {
         },
         Some("uri") => match args.get(1) {
             Some(u) => cmd_uri(u),
+            None => {
+                usage();
+                ExitCode::from(64)
+            }
+        },
+        Some("task") => match args.get(1) {
+            Some(u) => cmd_task(u),
             None => {
                 usage();
                 ExitCode::from(64)
