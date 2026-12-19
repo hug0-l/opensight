@@ -203,6 +203,29 @@ mod tests {
     }
 
     #[test]
+    fn transcode_copy_when_available() {
+        let cap = capability();
+        if cap["available"] != true {
+            eprintln!("skipping: ffmpeg/ffprobe not available");
+            return;
+        }
+        let dir = tmp_dir("transcode");
+        let src = dir.join("in.wav");
+        let dst = dir.join("out.wav");
+        fs::write(&src, tiny_wav()).unwrap();
+        transcode(
+            src.to_str().unwrap(),
+            dst.to_str().unwrap(),
+            &["-c".to_string(), "copy".to_string()],
+        )
+        .expect("copy transcode");
+        assert!(fs::metadata(&dst).unwrap().len() > 0);
+        let probe = probe_json(dst.to_str().unwrap()).unwrap();
+        assert_eq!(probe["streams"][0]["codec_type"], "audio");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn missing_binary_is_a_clean_error() {
         let prev = std::env::var_os("OPENSIGHT_FFPROBE");
         std::env::set_var("OPENSIGHT_FFPROBE", "definitely-not-a-real-ffprobe-xyz");

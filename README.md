@@ -108,3 +108,4 @@ Request bodies are capped at 64 KiB (`413`); path/JSON/validation failures retur
     cargo run --bin opensight -- ui 8765 [file]              # Web GUI at http://127.0.0.1:8765
     cargo run --bin opensight -- ffprobe <file>               # FFmpeg bridge JSON (optional install)
     cargo run --bin opensight -- frame <in> <out.png> [secs]  # extract one frame
+    cargo run --bin opensight -- transcode <in> <out> [ffmpeg args...] # convert/remux via FFmpeg bridge

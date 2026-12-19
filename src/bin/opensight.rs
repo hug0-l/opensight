@@ -94,6 +94,22 @@ fn cmd_frame(input: &str, output: &str, at_secs: f64) -> ExitCode {
     }
 }
 
+fn cmd_transcode(input: &str, output: &str, extra: &[String]) -> ExitCode {
+    match ffmpeg::transcode(input, output, extra) {
+        Ok(()) => {
+            println!(
+                "{}",
+                json!({"kind": "transcoded", "input": input, "output": output, "args": extra})
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("opensight: {e}");
+            ExitCode::from(6)
+        }
+    }
+}
+
 fn cmd_engine(open: Option<String>) -> ExitCode {
     let mut eng = Engine::new();
     if let Some(p) = open {
@@ -205,6 +221,7 @@ fn usage() {
     eprintln!("  opensight hdr <pq|hlg> <r> <g> <b>       tone-map encoded RGB (0..1) to SDR BT.709 as JSON");
     eprintln!("  opensight ffprobe <file>                 ffprobe JSON bridge (optional FFmpeg install)");
     eprintln!("  opensight frame <in> <out.png> [at_secs] extract one frame via the FFmpeg bridge");
+    eprintln!("  opensight transcode <in> <out> [ffmpeg args...] convert/remux via the FFmpeg bridge");
     eprintln!("  opensight engine [--open <file>]         line-oriented Engine protocol REPL (stdin)");
     eprintln!("  opensight trim-audio <in> <out> <ms> <ms> trim a PCM WAV to [start,end) (end 0 = EOF)");
     eprintln!("  opensight serve <port> <file>            WebSocket Engine server on 127.0.0.1:<port>");
@@ -258,6 +275,16 @@ fn main() -> ExitCode {
             (Some(i), Some(o)) => {
                 let at = args.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
                 cmd_frame(i, o, at)
+            }
+            _ => {
+                usage();
+                ExitCode::from(64)
+            }
+        },
+        Some("transcode") => match (args.get(1), args.get(2)) {
+            (Some(i), Some(o)) => {
+                let extra: Vec<String> = args.iter().skip(3).cloned().collect();
+                cmd_transcode(i, o, &extra)
             }
             _ => {
                 usage();
