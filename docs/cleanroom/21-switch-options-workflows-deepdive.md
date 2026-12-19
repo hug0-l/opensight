@@ -252,3 +252,34 @@ the WPF controls (tab icons etc.). No additional executable tooling is installed
   earlier "BT.2390/2408" assumption; loudness BS1770-3/-1, scopes Luma/Vector/Component Parade.
 - Hidden controls: External Preview Output Port (SWITCHWIN-5090), Preferred External Playout
   Division Mode (SWITCHWIN-4872); hidden AFD options; external preview AJA/BMD handshake inferred.
+
+## 11. Addendum 2 — 2026-12-19 Switch CLR metadata pass (G5)
+
+Evidence: `evidence/switch-managed-types.tsv` (5,139 types), `switch-managed-inspector.md`.
+
+- CLR metadata parsed cleanly (5,139 TypeDefs; 10,106 methods; 15,864 fields; 25 properties;
+  7,731 custom attributes; 443 TypeRefs). The CLR layer is a WPF host for the native DAK view
+  toolkit, not an Inspector view-model: 72 managed classes wrap TextBox/ComboBox/CheckBox/
+  Popup/ListView/Slider/etc. and hold a `DAK.DManagedWPtr<NativeType> mOwner` forwarding events to
+  native DAK objects. Only 25 CLR properties exist (22 on DAK.DSysButton, 2 on ShimCanvas, 1 CRT)
+  — no inspector field is a CLR property.
+- Editability is native `DAK.DProperty` (208 B, 67 attributed methods): IsReadOnly,
+  CanWriteReadOnly, IsCorrectType, Populated, MultipleValues, SetMultipleValues, typed Get/Set,
+  SetSubValueByType, AddObserver, Key; containers DPropertyT<T>, DPropertyEnumT/ FourEnumT,
+  DPropertyVectorT/VectorBaseT, DPropertyObjectT, DPropertyFn.
+- Inspector wrappers identified (tag mapping inferred by name/base): DAK.DSysTextField,
+  Switch.DUpsellTextField (text validators), Switch.DSysTimeCodeEntryField, DAK.DSysText/
+  DSysPopup/DSysComboBox/DSysCheckbox/DSysRadioButton/DStepperPanel/DSysButton/DStepperPanel/
+  DSysListView/ShimCanvas (TableView cells), DOSDisclosure, DSysSplitBarView, DSysPathPopup,
+  DSliderPanel; edit host DAK.DEditorCanvasWpf, DEditor, DWindow (ShowEditorOverlay, EndEditing,
+  EditorRedrawGuidelines), DWpfWin, DWpfCmdRouter, DRelayCommand, DWpfApp.
+- Conflicts/analysis: no managed Inspector/Analysis/AnalysisDataController/ViewModel/ConflictButton
+  types. `Switch.Conflict` is a 1,048 B native opaque record with 0 metadata methods, carried by
+  DPropertyVectorT<Switch::Conflict> with four-valued MediaType enum property — confirms the
+  analysis layer is fully native (SW-Q-04 decision unchanged).
+- Preferences/Recent: DAK.DPreferencesWindow (5,768 B, Init/CreateContentView/
+  Deserialize(DXml*)/Show/DidChangeProperty), DPreferences/DPreferencesXp, SAppPreferences
+  (30,264 B); no key names in CLR metadata; Recent = DApplication.RecentList/ClearRecentList/
+  RemoveItemFromRecentList. No format/export option lists or iTunes data in managed metadata.
+- Next bounded decompilation targets: DAK.DProperty editability predicates (native callees),
+  DSysTextField/DTextFieldXp validators, DPreferencesWindow::Deserialize, DDataController.
