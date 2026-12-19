@@ -91,6 +91,34 @@ fn cli_engine_repl_answers_version() {
 }
 
 #[test]
+fn cli_hdr_prints_tone_mapped_json() {
+    let exe = env!("CARGO_BIN_EXE_opensight");
+    let out = Command::new(exe)
+        .args(["hdr", "pq", "0.5", "0.5", "0.5"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["kind"], "hdr tone map");
+    assert_eq!(v["transfer"], "pq");
+    let rgb = v["output"].as_array().unwrap();
+    assert_eq!(rgb.len(), 3);
+    for c in rgb {
+        let x = c.as_f64().unwrap();
+        assert!(x.is_finite() && (0.0..=1.0).contains(&x), "channel {x}");
+    }
+    let out = Command::new(exe)
+        .args(["hdr", "hlg", "0.5", "0.5", "0.5"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["transfer"], "hlg");
+    let out = Command::new(exe).args(["hdr", "srgb", "0.5", "0.5", "0.5"]).output().unwrap();
+    assert!(!out.status.success());
+}
+
+#[test]
 fn cli_inspect_rejects_non_media() {
     let exe = env!("CARGO_BIN_EXE_opensight");
     let out = Command::new(exe).arg("inspect").arg("C:/definitely/not/here.bin").output().unwrap();

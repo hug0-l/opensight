@@ -5,7 +5,8 @@ use std::process::ExitCode;
 
 use opensight_engine::engine::VERSION;
 use opensight_engine::{
-    analysis::{AnalysisContext, AnalysisEngine}, avi, ebml, image, mpegts, mp4, uri, wav, ws, Engine,
+    analysis::{AnalysisContext, AnalysisEngine}, avi, ebml, hdr, image, mpegts, mp4, uri, wav, ws,
+    Engine,
 };
 use serde_json::{json, Value};
 
@@ -138,6 +139,42 @@ fn cmd_uri(uri: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_hdr(mode: &str, r: &str, g: &str, b: &str) -> ExitCode {
+    let (Ok(r), Ok(g), Ok(b)) = (r.parse::<f32>(), g.parse::<f32>(), b.parse::<f32>()) else {
+        eprintln!("opensight: r, g, b must be numbers");
+        return ExitCode::from(64);
+    };
+    let cfg = hdr::ToneMapConfig::default();
+    let input = [r, g, b];
+    let (transfer, output) = match mode.to_ascii_lowercase().as_str() {
+        "pq" => (
+            "pq",
+            hdr::tone_map_pq_to_sdr(input, &cfg),
+        ),
+        "hlg" => (
+            "hlg",
+            hdr::tone_map_hlg_to_sdr(input, &cfg),
+        ),
+        _ => {
+            eprintln!("opensight: transfer must be pq or hlg");
+            return ExitCode::from(64);
+        }
+    };
+    let report = json!({
+        "kind": "hdr tone map",
+        "transfer": transfer,
+        "input": input,
+        "output": output,
+        "config": {
+            "max_display_luminance": cfg.max_display_luminance,
+            "hlg_gamma": cfg.hlg_gamma,
+            "view_exposure_gain": cfg.view_exposure_gain,
+        },
+    });
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    ExitCode::SUCCESS
+}
+
 fn cmd_engine(open: Option<String>) -> ExitCode {
     let mut eng = Engine::new();
     if let Some(p) = open {
@@ -214,6 +251,7 @@ fn usage() {
     eprintln!("  opensight inspect <file>                 probe MP4/MOV, WAV or MPEG-TS as JSON");
     eprintln!("  opensight analyze <file>                 run analysis providers and print findings JSON");
     eprintln!("  opensight uri <uri>                      parse switch:// / switch-license:// URI as JSON");
+    eprintln!("  opensight hdr <pq|hlg> <r> <g> <b>       tone-map encoded RGB (0..1) to SDR BT.709 as JSON");
     eprintln!("  opensight engine [--open <file>]         line-oriented Engine protocol REPL (stdin)");
     eprintln!("  opensight trim-audio <in> <out> <ms> <ms> trim a PCM WAV to [start,end) (end 0 = EOF)");
     eprintln!("  opensight serve <port> <file>            WebSocket Engine server on 127.0.0.1:<port>");
@@ -244,6 +282,13 @@ fn main() -> ExitCode {
         Some("uri") => match args.get(1) {
             Some(u) => cmd_uri(u),
             None => {
+                usage();
+                ExitCode::from(64)
+            }
+        },
+        Some("hdr") => match (args.get(1), args.get(2), args.get(3), args.get(4)) {
+            (Some(m), Some(r), Some(g), Some(b)) => cmd_hdr(m, r, g, b),
+            _ => {
                 usage();
                 ExitCode::from(64)
             }
