@@ -312,6 +312,10 @@ impl UiState {
                 "POST" => Self::api_hdr(&req.body),
                 _ => method_not_allowed("POST"),
             },
+            "/api/tone-map" => match method.as_str() {
+                "POST" => Self::api_tone_map(&req.body),
+                _ => method_not_allowed("POST"),
+            },
             "/api/transcode" => match method.as_str() {
                 "POST" => Self::api_transcode(&req.body),
                 _ => method_not_allowed("POST"),
@@ -567,6 +571,80 @@ impl UiState {
                 obj.insert("path".into(), json!(path));
             }
             Ok(out)
+        })();
+        api_result(result)
+    }
+
+    /// `POST /api/tone-map` — run the CPU half-float tone-map row path on RGBA half
+    /// pixels (`src` array of u16 values or `src_hex`) and return BGRA8 bytes.
+    fn api_tone_map(body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            let obj = v.as_object().ok_or_else(|| ApiError::bad_request("body must be an object"))?;
+            let transfer: u8 = match obj.get("transfer") {
+                None => 0,
+                Some(Value::Number(n)) => n.as_u64().filter(|x| *x <= 255).ok_or_else(|| ApiError::bad_request("transfer must be 0, 1 or 2"))? as u8,
+                Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                    "sdr" => 0,
+                    "pq" => 1,
+                    "hlg" => 2,
+                    _ => return Err(ApiError::bad_request("transfer must be sdr, pq or hlg")),
+                },
+                _ => return Err(ApiError::bad_request("transfer must be a number or string")),
+            };
+            if transfer > 2 {
+                return Err(ApiError::bad_request("transfer must be 0, 1 or 2"));
+            }
+            let src: Vec<u16> = if let Some(arr) = obj.get("src").and_then(Value::as_array) {
+                arr.iter()
+                    .map(|x| x.as_u64().filter(|n| *n <= 0xFFFF).map(|n| n as u16))
+                    .collect::<Option<Vec<u16>>>()
+                    .ok_or_else(|| ApiError::bad_request("src must be u16 values"))?
+            } else if let Some(hex) = obj.get("src_hex").and_then(Value::as_str) {
+                let clean: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+                if clean.len() % 4 != 0 {
+                    return Err(ApiError::bad_request("src_hex must contain whole 16-bit little-endian values"));
+                }
+                let mut out = Vec::with_capacity(clean.len() / 4);
+                for chunk in clean.chunks_exact(4) {
+                    let hi = hex_val(chunk[0]).zip(hex_val(chunk[1])).ok_or_else(|| ApiError::bad_request("invalid hex"))?;
+                    let lo = hex_val(chunk[2]).zip(hex_val(chunk[3])).ok_or_else(|| ApiError::bad_request("invalid hex"))?;
+                    out.push(u16::from_le_bytes([(hi.0 << 4) | hi.1, (lo.0 << 4) | lo.1]));
+                }
+                out
+            } else {
+                return Err(ApiError::bad_request("src or src_hex is required"));
+            };
+            if src.len() % 4 != 0 {
+                return Err(ApiError::bad_request("src length must be a multiple of 4 (RGBA half per pixel)"));
+            }
+            let width = match obj.get("width").and_then(Value::as_u64) {
+                Some(w) if w as usize == src.len() / 4 => w as usize,
+                Some(_) => return Err(ApiError::bad_request("width must equal src.len()/4")),
+                None => src.len() / 4,
+            };
+            if width == 0 {
+                return Err(ApiError::bad_request("at least one pixel is required"));
+            }
+            let opts = crate::tone_map_cpu::ToneMapOptions {
+                max_display_luminance: obj.get("max_display_luminance").and_then(Value::as_f64).unwrap_or(1000.0) as f32,
+                hlg_gamma: obj.get("hlg_gamma").and_then(Value::as_f64).unwrap_or(1.2) as f32,
+            };
+            let flag5 = obj.get("flag5").and_then(Value::as_u64).unwrap_or(0).min(255) as u8;
+            let matrix = obj.get("apply_matrix").and_then(Value::as_bool).unwrap_or(false);
+            let caches = crate::tone_map_cpu::ToneMapCaches::new();
+            let mut dst = vec![0u8; width * 4];
+            crate::tone_map_cpu::tone_map_row_to_bgra8(&src, &mut dst, width, transfer, flag5, opts, &caches, matrix)
+                .map_err(ApiError::bad_request)?;
+            let hex_string: String = dst.iter().map(|b| format!("{b:02x}")).collect();
+            Ok(json!({
+                "width": width,
+                "transfer": transfer,
+                "bytesPerPixel": 4,
+                "bgra": dst,
+                "bgra_hex": hex_string,
+                "bytes": dst.len(),
+            }))
         })();
         api_result(result)
     }

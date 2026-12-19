@@ -693,6 +693,17 @@ fn iso_bmff_conflicts(info: &mp4::Mp4Info, out: &mut Vec<Finding>) {
         }
     }
     for colour in &info.video_colour {
+        if matches!(colour.colour_type.as_str(), "prof" | "rICC") {
+            conflict_finding(
+                out,
+                "ColorSpaceConflict",
+                format!(
+                    "Conflict detected. The container carries an opaque ICC colour profile ('{}'), so the essence colour space cannot be verified against the container metadata.",
+                    colour.colour_type
+                ),
+            );
+            continue;
+        }
         if !matches!(colour.colour_type.as_str(), "nclx" | "nclc") {
             continue;
         }
@@ -733,6 +744,58 @@ fn iso_bmff_conflicts(info: &mp4::Mp4Info, out: &mut Vec<Finding>) {
                         "Conflict detected. The container says the color matrix coefficients is {name} ({m}), but the essence colour metadata is unknown."
                     ),
                 );
+            }
+        }
+    }
+
+    // Cross-track colour mismatch: when multiple video tracks carry explicit
+    // nclx/nclc codes, differing values between tracks are a container-level conflict.
+    if info.video_colour.len() > 1 {
+        let first = &info.video_colour[0];
+        if matches!(first.colour_type.as_str(), "nclx" | "nclc") {
+            for other in &info.video_colour[1..] {
+                if !matches!(other.colour_type.as_str(), "nclx" | "nclc") {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (first.primaries, other.primaries) {
+                    if conflict_value_differs(a as u32, b as u32, true) {
+                        conflict_finding(
+                            out,
+                            "ColorPrimariesConflict",
+                            format!(
+                                "Conflict detected. Video track 1 says the color primaries is {} ({a}), but another video track says {} ({b}).",
+                                mp4::colour_primaries_name(a),
+                                mp4::colour_primaries_name(b)
+                            ),
+                        );
+                    }
+                }
+                if let (Some(a), Some(b)) = (first.transfer, other.transfer) {
+                    if conflict_value_differs(a as u32, b as u32, true) {
+                        conflict_finding(
+                            out,
+                            "ColorTransferCharacteristicsConflict",
+                            format!(
+                                "Conflict detected. Video track 1 says the transfer characteristics is {} ({a}), but another video track says {} ({b}).",
+                                mp4::transfer_characteristics_name(a),
+                                mp4::transfer_characteristics_name(b)
+                            ),
+                        );
+                    }
+                }
+                if let (Some(a), Some(b)) = (first.matrix, other.matrix) {
+                    if conflict_value_differs(a as u32, b as u32, true) {
+                        conflict_finding(
+                            out,
+                            "ColorMatrixCoefficientsConflict",
+                            format!(
+                                "Conflict detected. Video track 1 says the matrix coefficients is {} ({a}), but another video track says {} ({b}).",
+                                mp4::matrix_coefficients_name(a),
+                                mp4::matrix_coefficients_name(b)
+                            ),
+                        );
+                    }
+                }
             }
         }
     }
@@ -996,6 +1059,40 @@ mod tests {
         assert!(!conflict_language_differs("eng", "und"));
         assert!(!conflict_language_differs("```", "eng"));
         assert!(!conflict_language_differs("en", "fr"));
+    }
+
+    #[test]
+    fn iso_bmff_detects_icc_and_cross_track_colour_conflicts() {
+        let mut info = mp4::Mp4Info::default();
+        info.video_colour = vec![mp4::ColourInfo {
+            colour_type: "prof".into(),
+            ..Default::default()
+        }];
+        let mut out = Vec::new();
+        iso_bmff_conflicts(&info, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, "ColorSpaceConflict");
+
+        let mut info = mp4::Mp4Info::default();
+        info.video_colour = vec![
+            mp4::ColourInfo { colour_type: "nclx".into(), primaries: Some(1), transfer: Some(1), matrix: Some(1), full_range: None },
+            mp4::ColourInfo { colour_type: "nclx".into(), primaries: Some(9), transfer: Some(1), matrix: Some(9), full_range: None },
+        ];
+        let mut out = Vec::new();
+        iso_bmff_conflicts(&info, &mut out);
+        let ids: Vec<&str> = out.iter().map(|f| f.id.as_str()).collect();
+        assert!(ids.contains(&"ColorPrimariesConflict"), "{ids:?}");
+        assert!(ids.contains(&"ColorMatrixCoefficientsConflict"), "{ids:?}");
+        assert!(!ids.contains(&"ColorTransferCharacteristicsConflict"), "{ids:?}");
+        // Value 2 is meaningful for colour properties, so it conflicts with 9.
+        let mut info = mp4::Mp4Info::default();
+        info.video_colour = vec![
+            mp4::ColourInfo { colour_type: "nclx".into(), primaries: Some(2), ..Default::default() },
+            mp4::ColourInfo { colour_type: "nclx".into(), primaries: Some(9), ..Default::default() },
+        ];
+        let mut out = Vec::new();
+        iso_bmff_conflicts(&info, &mut out);
+        assert!(out.iter().any(|f| f.id == "ColorPrimariesConflict"));
     }
 
     #[test]
