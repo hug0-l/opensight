@@ -8,11 +8,44 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='1' y='1' width='30' height='30' rx='8' fill='%230d1622'/%3E%3Cpath d='M5 16c3.4-5.2 7.3-7.8 11-7.8s7.6 2.6 11 7.8c-3.4 5.2-7.3 7.8-11 7.8S8.4 21.2 5 16Z' fill='none' stroke='%237ee3fb' stroke-width='2.2'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%23ffb454'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/ui/style.css">
 </head>
-<body>
-  <header class="topbar">
+<body data-screen="welcome">
+
+  <!-- OpenSight's own 16 px geometric icon sprite (hand-drawn for this project). -->
+  <svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false">
+    <defs>
+      <symbol id="i-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></symbol>
+      <symbol id="i-play" viewBox="0 0 16 16"><path d="M5 3.2v9.6L12.8 8 5 3.2Z" fill="currentColor"/></symbol>
+      <symbol id="i-pause" viewBox="0 0 16 16"><rect x="4" y="3" width="3" height="10" rx="1" fill="currentColor"/><rect x="9" y="3" width="3" height="10" rx="1" fill="currentColor"/></symbol>
+      <symbol id="i-step-back" viewBox="0 0 16 16"><path d="M11.5 3.8 6.2 8l5.3 4.2V3.8Z" fill="currentColor"/></symbol>
+      <symbol id="i-step-fwd" viewBox="0 0 16 16"><path d="M4.5 3.8 9.8 8l-5.3 4.2V3.8Z" fill="currentColor"/></symbol>
+      <symbol id="i-skip-back" viewBox="0 0 16 16"><path d="M7.6 4 2.8 8l4.8 4V4Z" fill="currentColor"/><path d="M13.4 4 8.6 8l4.8 4V4Z" fill="currentColor"/></symbol>
+      <symbol id="i-skip-fwd" viewBox="0 0 16 16"><path d="M8.4 4l4.8 4-4.8 4V4Z" fill="currentColor"/><path d="M2.6 4l4.8 4-4.8 4V4Z" fill="currentColor"/></symbol>
+      <symbol id="i-start" viewBox="0 0 16 16"><path d="M3.6 3.5v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M12.6 4 6.4 8l6.2 4V4Z" fill="currentColor"/></symbol>
+      <symbol id="i-end" viewBox="0 0 16 16"><path d="M12.4 3.5v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M3.4 4l6.2 4-6.2 4V4Z" fill="currentColor"/></symbol>
+      <symbol id="i-loop" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.4A4.3 4.3 0 0 1 7.3 3.1h3.4"/><path d="M8.9 1.3l2 1.8-2 1.8"/><path d="M13 8.6a4.3 4.3 0 0 1-4.3 4.3H5.3"/><path d="M7.1 14.7l-2-1.8 2-1.8"/></symbol>
+      <symbol id="i-volume" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 6.2h2.3L8.2 3.5v9L4.9 9.8H2.6V6.2Z"/><path d="M10.6 6a2.8 2.8 0 0 1 0 4"/><path d="M12.3 4.3a5.2 5.2 0 0 1 0 7.4"/></symbol>
+      <symbol id="i-search" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.2"/><path d="M10.2 10.2l3.3 3.3"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M2.2 4.6a1 1 0 0 1 1-1h3l1.4 1.6h5.2a1 1 0 0 1 1 1v5.6a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V4.6Z"/></symbol>
+      <symbol id="i-export" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.6v7.2"/><path d="M5.2 5.2 8 2.6l2.8 2.6"/><path d="M3 9.4v2.8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V9.4"/></symbol>
+      <symbol id="i-warn" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.2 14.2 13H1.8L8 2.2Z"/><path d="M8 6.2v3.2"/><circle cx="8" cy="11.2" r="0.6" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-info" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="6"/><path d="M8 7.3v3.6"/><circle cx="8" cy="5" r="0.6" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-error" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="6"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"/></symbol>
+      <symbol id="i-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.4l3.2 3.2L13 4.8"/></symbol>
+      <symbol id="i-close" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="10" rx="1.6"/><path d="M4.6 6.2 6.8 8l-2.2 1.8"/><path d="M8.4 10h3"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M1.6 8C3.2 5 5.5 3.6 8 3.6S12.8 5 14.4 8c-1.6 3-3.9 4.4-6.4 4.4S3.2 11 1.6 8Z"/><circle cx="8" cy="8" r="2.1"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.2v9.6M3.2 8h9.6"/></symbol>
+      <symbol id="i-minus" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.2 8h9.6"/></symbol>
+      <symbol id="i-sliders" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 5h10M3 11h10"/><circle cx="6" cy="5" r="1.7"/><circle cx="10.5" cy="11" r="1.7"/></symbol>
+    </defs>
+  </svg>
+
+  <header class="topbar" id="topbar">
     <div class="topbar-inner">
-      <div class="brand">
-        <svg class="logo" viewBox="0 0 40 40" width="38" height="38" role="img" aria-label="OpenSight logo">
+      <button type="button" class="brand" id="brand-home" title="Show the OpenSight Welcome screen" aria-label="OpenSight — show Welcome screen">
+        <svg class="logo" viewBox="0 0 40 40" width="34" height="34" aria-hidden="true">
           <defs>
             <linearGradient id="os-grad-a" x1="6" y1="8" x2="34" y2="32" gradientUnits="userSpaceOnUse">
               <stop offset="0" stop-color="#8ae8fd"/>
@@ -29,11 +62,14 @@
           <circle cx="20" cy="20" r="2.3" fill="url(#os-grad-b)"/>
           <circle cx="29.5" cy="11.5" r="1.6" fill="#8ae8fd"/>
         </svg>
-        <div class="brand-text">
+        <span class="brand-text">
           <span class="brand-name">Open<em>Sight</em></span>
           <span class="brand-tag">media inspector &amp; engine workbench</span>
-        </div>
-      </div>
+        </span>
+      </button>
+
+      <nav class="menubar" id="menubar" role="menubar" aria-label="Main menu"></nav>
+
       <div class="topbar-right">
         <span class="version-chip" id="version-chip">v—</span>
         <span class="conn" id="conn">
@@ -44,178 +80,448 @@
     </div>
   </header>
 
-  <nav class="tabs" aria-label="Workspace">
-    <div class="tabs-inner" role="tablist" aria-label="OpenSight tools">
-      <button type="button" class="tab is-active" role="tab" id="tab-inspector" aria-controls="panel-inspector" aria-selected="true" data-tab="inspector">Inspector</button>
-      <button type="button" class="tab" role="tab" id="tab-console" aria-controls="panel-console" aria-selected="false" data-tab="console">Engine console</button>
-      <button type="button" class="tab" role="tab" id="tab-hdr" aria-controls="panel-hdr" aria-selected="false" data-tab="hdr">HDR calculator</button>
-    </div>
-  </nav>
-
   <main id="app" class="app">
-    <!-- ============================== Inspector ============================== -->
-    <section class="panel is-active" id="panel-inspector" role="tabpanel" aria-labelledby="tab-inspector">
-      <form class="inspect-bar card" id="inspect-form" autocomplete="off">
-        <label class="sr-only" for="inspect-path">Local media file path</label>
-        <div class="path-field">
-          <svg class="path-icon" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
-            <circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="currentColor" stroke-width="1.8"/>
-            <path d="m13 13 4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-          </svg>
-          <input id="inspect-path" name="path" type="text" placeholder="C:\Media\clip.mp4   or   /home/user/clip.wav" spellcheck="false" autocapitalize="off" required>
-        </div>
-        <button type="submit" class="btn btn-primary" id="inspect-btn">Inspect</button>
-      </form>
-      <p class="hint">Probes a file on this machine with OpenSight's native readers (MP4/MOV, WAV, MPEG-TS, AVI, Matroska, images) and runs the v1 analysis providers.</p>
 
-      <div class="banner is-error" id="inspect-error" role="alert" hidden></div>
-
-      <div id="inspector-empty" class="empty card">
-        <svg class="empty-icon" viewBox="0 0 64 64" width="58" height="58" aria-hidden="true">
-          <path d="M7 32c7-11.5 15.4-17.3 25-17.3S50 20.5 57 32c-7 11.5-15.4 17.3-25 17.3S14 43.5 7 32Z" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round"/>
-          <circle cx="32" cy="32" r="9.5" fill="none" stroke="currentColor" stroke-width="2.4"/>
-          <circle cx="32" cy="32" r="3.6" fill="currentColor"/>
-        </svg>
-        <h3>Nothing inspected yet</h3>
-        <p>Enter the path of a local media file above and choose <strong>Inspect</strong>.</p>
-      </div>
-
-      <div id="inspector-result" hidden>
-        <section class="doc-head card">
-          <div class="doc-title">
-            <span class="doc-format" id="doc-format">—</span>
-            <div class="doc-name-wrap">
-              <h2 id="doc-name">—</h2>
-              <p class="doc-path" id="doc-path">—</p>
+    <!-- ============================= Welcome / Splash ============================= -->
+    <section class="welcome" id="welcome-view" aria-labelledby="welcome-title">
+      <div class="welcome-grid">
+        <div class="welcome-hero card">
+          <div class="welcome-brand">
+            <svg class="logo logo-lg" viewBox="0 0 40 40" width="60" height="60" aria-hidden="true">
+              <defs>
+                <linearGradient id="os-grad-c" x1="6" y1="8" x2="34" y2="32" gradientUnits="userSpaceOnUse">
+                  <stop offset="0" stop-color="#8ae8fd"/>
+                  <stop offset="1" stop-color="#2f9fd0"/>
+                </linearGradient>
+                <linearGradient id="os-grad-d" x1="14" y1="14" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+                  <stop offset="0" stop-color="#ffd08a"/>
+                  <stop offset="1" stop-color="#ff9f43"/>
+                </linearGradient>
+              </defs>
+              <rect x="1" y="1" width="38" height="38" rx="11" fill="#0d1622" stroke="#7ee3fb" stroke-opacity="0.3" stroke-width="1.5"/>
+              <path d="M6 20c4.2-6.6 9-9.9 14-9.9S29.8 13.4 34 20c-4.2 6.6-9 9.9-14 9.9S10.2 26.6 6 20Z" fill="none" stroke="url(#os-grad-c)" stroke-width="2.6" stroke-linejoin="round"/>
+              <circle cx="20" cy="20" r="5.4" fill="none" stroke="url(#os-grad-c)" stroke-width="2.2"/>
+              <circle cx="20" cy="20" r="2.3" fill="url(#os-grad-d)"/>
+              <circle cx="29.5" cy="11.5" r="1.6" fill="#8ae8fd"/>
+            </svg>
+            <div>
+              <p class="eyebrow">Welcome to</p>
+              <h1 id="welcome-title">OpenSight</h1>
             </div>
           </div>
-          <div class="stats" id="doc-stats"></div>
+          <p class="welcome-lede">A clean-room media <strong>player, inspector and converter</strong> workbench. Probe a local file to review its container and tracks, run the v1 analysis checks and explore the Engine and HDR tools — everything stays on this machine.</p>
+
+          <form class="open-form" id="welcome-form" autocomplete="off">
+            <label class="sr-only" for="welcome-path">Local media file path</label>
+            <div class="path-field">
+              <svg class="icon path-icon" aria-hidden="true"><use href="#i-search"/></svg>
+              <input id="welcome-path" type="text" placeholder="C:\Media\clip.mp4   or   /home/user/clip.wav" spellcheck="false" autocapitalize="off" required>
+            </div>
+            <button type="submit" class="btn btn-primary" id="welcome-open">Inspect</button>
+          </form>
+          <div class="banner is-error" id="welcome-error" role="alert" hidden></div>
+
+          <div class="welcome-actions">
+            <button type="button" class="btn btn-ghost" id="welcome-resume" hidden>Back to workspace</button>
+            <button type="button" class="shortcut-card" id="welcome-hdr">
+              <svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg>
+              <span><b>HDR Calculator</b><small>PQ / HLG → SDR tone map</small></span>
+            </button>
+            <button type="button" class="shortcut-card" id="welcome-console">
+              <svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>
+              <span><b>Engine Console</b><small>Send Engine protocol commands</small></span>
+            </button>
+          </div>
+
+          <p class="welcome-foot">Native probes: MP4/MOV · WAV · MPEG-TS · AVI · Matroska · PNG/JPEG/GIF · analysis v1 providers. Nothing is uploaded or fetched from the network.</p>
+        </div>
+
+        <aside class="welcome-recents card" aria-labelledby="recents-title">
+          <header class="card-head">
+            <div>
+              <h2 id="recents-title">Recent Media</h2>
+              <p class="card-sub">Stored only in this browser (localStorage).</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="recents-clear">Clear</button>
+          </header>
+          <ul class="recents-list" id="recents-list"></ul>
+          <div class="recents-empty" id="recents-empty">No recent media yet. Files you inspect appear here.</div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ============================= Workspace ============================= -->
+    <div class="workspace" id="workspace-view" hidden>
+      <div class="workspace-grid">
+
+        <!-- Centre player stage column -->
+        <section class="stage-col" aria-label="Player stage">
+          <div class="stage card" id="stage">
+            <div class="stage-bar">
+              <div class="stage-file">
+                <span class="doc-format" id="stage-format">NO MEDIA</span>
+                <span class="stage-name" id="stage-name">No document open</span>
+                <span class="stage-path" id="stage-path"></span>
+              </div>
+              <div class="stage-tools">
+                <span class="chip-state" id="stage-state" hidden></span>
+                <button type="button" class="btn btn-ghost btn-sm" id="stage-open"><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg> Open…</button>
+              </div>
+            </div>
+
+            <div class="stage-screen" id="stage-screen">
+              <div class="stage-screen-inner">
+                <svg class="stage-mark" viewBox="0 0 64 64" width="60" height="60" aria-hidden="true">
+                  <path d="M7 32c7-11.5 15.4-17.3 25-17.3S50 20.5 57 32c-7 11.5-15.4 17.3-25 17.3S14 43.5 7 32Z" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round"/>
+                  <circle cx="32" cy="32" r="9.5" fill="none" stroke="currentColor" stroke-width="2.4"/>
+                  <circle cx="32" cy="32" r="3.6" fill="currentColor"/>
+                </svg>
+                <p class="stage-headline" id="stage-headline">No document open</p>
+                <p class="stage-sub" id="stage-sub">Choose Open… or run start server &lt;port&gt; &lt;file&gt; in the Engine Console.</p>
+                <div class="stage-facts" id="stage-facts"></div>
+              </div>
+              <!-- Player overlays: hidden by default, toggled from View ▸ Overlay Badges -->
+              <div class="stage-overlays" id="stage-overlays" hidden>
+                <div class="overlay-row" id="overlay-stats"></div>
+                <div class="overlay-row" id="overlay-meta"></div>
+                <div class="overlay-row" id="overlay-badges"></div>
+              </div>
+            </div>
+
+            <!-- TransportControlRow -->
+            <div class="transport" id="transport" aria-label="Transport controls">
+              <div class="transport-buttons">
+                <button type="button" class="tbtn tbtn-main" data-cmd="play" data-enginelabel="Play" title="Play (Engine: play)"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="sr-only">Play</span></button>
+                <button type="button" class="tbtn" data-cmd="pause" data-enginelabel="Pause" title="Pause (Engine: pause)"><svg class="icon" aria-hidden="true"><use href="#i-pause"/></svg><span class="sr-only">Pause</span></button>
+                <button type="button" class="tbtn" data-cmd="step backward" data-enginelabel="Step Backward" title="Step Backward (Engine: step backward)"><svg class="icon" aria-hidden="true"><use href="#i-step-back"/></svg><span class="sr-only">Step backward</span></button>
+                <button type="button" class="tbtn" data-cmd="step forward" data-enginelabel="Step Forward" title="Step Forward (Engine: step forward)"><svg class="icon" aria-hidden="true"><use href="#i-step-fwd"/></svg><span class="sr-only">Step forward</span></button>
+                <button type="button" class="tbtn" data-cmd="skip backward 10" data-enginelabel="Skip Backward 10 s" title="Skip Backward 10 s (Engine: skip backward 10)"><svg class="icon" aria-hidden="true"><use href="#i-skip-back"/></svg><span class="sr-only">Skip backward 10 seconds</span></button>
+                <button type="button" class="tbtn" data-cmd="skip forward 10" data-enginelabel="Skip Forward 10 s" title="Skip Forward 10 s (Engine: skip forward 10)"><svg class="icon" aria-hidden="true"><use href="#i-skip-fwd"/></svg><span class="sr-only">Skip forward 10 seconds</span></button>
+                <button type="button" class="tbtn" data-cmd="jump to start" data-enginelabel="Jump to Start" title="Jump to Start (Engine: jump to start)"><svg class="icon" aria-hidden="true"><use href="#i-start"/></svg><span class="sr-only">Jump to start</span></button>
+                <button type="button" class="tbtn" data-cmd="jump to end" data-enginelabel="Jump to End" title="Jump to End (Engine: jump to end)"><svg class="icon" aria-hidden="true"><use href="#i-end"/></svg><span class="sr-only">Jump to end</span></button>
+              </div>
+
+              <div class="transport-readout">
+                <span class="tc tc-current" id="tc-current" title="Current timecode (placeholder)">00:00:00:00</span>
+                <input type="range" class="scrubber" id="scrubber" min="0" max="1000" value="0" disabled aria-label="Scrubber (not available in this build)" title="Scrubber not available in this build">
+                <span class="tc tc-total" id="tc-total" title="Document duration">—</span>
+              </div>
+
+              <div class="transport-aux">
+                <button type="button" class="tbtn" id="t-loop" title="Loop (Engine: loop on / loop off)" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-loop"/></svg><span class="sr-only">Toggle loop</span></button>
+                <button type="button" class="tbtn" id="t-mute" disabled title="Mute not available in this build"><svg class="icon" aria-hidden="true"><use href="#i-volume"/></svg><span class="sr-only">Mute</span></button>
+                <input type="range" class="volume" id="volume" min="0" max="100" value="80" disabled aria-label="Volume (not available in this build)" title="Volume not available in this build">
+              </div>
+            </div>
+
+            <!-- Jump to… (JumpToTimeView: Time / Frame Count / Timecode tabs) -->
+            <div class="jump-bar" id="jump-bar">
+              <div class="jump-tabs" role="tablist" aria-label="Jump to">
+                <button type="button" class="jump-tab is-active" role="tab" aria-selected="true" data-jump="time">Time</button>
+                <button type="button" class="jump-tab" role="tab" aria-selected="false" data-jump="frames">Frame Count</button>
+                <button type="button" class="jump-tab" role="tab" aria-selected="false" data-jump="timecode">Timecode</button>
+              </div>
+              <form class="jump-form" id="jump-form" autocomplete="off">
+                <label class="sr-only" for="jump-input">Jump target</label>
+                <input id="jump-input" type="text" placeholder="00:00:01.000" spellcheck="false" autocomplete="off">
+                <button type="submit" class="btn btn-ghost btn-sm" id="jump-go">Go</button>
+              </form>
+              <span class="jump-hint" id="jump-hint">Jumps via <code>jump to &lt;seconds&gt;</code>.</span>
+            </div>
+
+            <!-- TimelineView (collapsible timeline strip) -->
+            <div class="timeline" id="timeline-strip">
+              <div class="timeline-bar">
+                <label class="sr-only" for="timeline-display">Timeline display mode</label>
+                <select id="timeline-display" disabled title="Timeline display modes not available in this build">
+                  <option>GOP</option><option>Datarate</option><option>Flags</option><option>Audio Waveforms</option>
+                </select>
+                <span class="timeline-zoom"><span>Zoom:</span><input type="range" id="timeline-zoom" min="0" max="4" step="1" value="1" disabled aria-label="Timeline zoom (not available in this build)" title="Timeline zoom not available in this build"></span>
+                <span class="gop-legend" aria-label="Frame type legend"><i class="dot dot-i"></i>I: — <i class="dot dot-p"></i>P: — <i class="dot dot-b"></i>B: —</span>
+              </div>
+              <div class="timeline-body" id="timeline-body">
+                <div class="timeline-ruler" id="timeline-ruler" aria-hidden="true"></div>
+                <div class="timeline-placeholder">Indexing… <span>timeline layers are not decoded in this build</span></div>
+                <div class="timeline-playhead" id="timeline-playhead"></div>
+              </div>
+            </div>
+          </div>
         </section>
 
-        <div class="grid-2">
-          <section class="card">
-            <header class="card-head">
-              <h3>Container &amp; format</h3>
-              <span class="card-tag" id="card-container-tag"></span>
-            </header>
-            <dl class="kv" id="container-rows"></dl>
-          </section>
-
-          <section class="card">
-            <header class="card-head">
-              <h3>Analysis findings</h3>
-              <span class="count-pill" id="findings-count">0</span>
-            </header>
-            <ul class="findings" id="findings-list"></ul>
-          </section>
-        </div>
-      </div>
-    </section>
-
-    <!-- ============================== Engine console ============================== -->
-    <section class="panel" id="panel-console" role="tabpanel" aria-labelledby="tab-console" hidden>
-      <div class="card console-card">
-        <header class="card-head">
-          <div>
-            <h3>Engine console</h3>
-            <p class="card-sub">Plain-text commands dispatched by the Engine protocol — the same dispatcher as <code>opensight engine</code> and <code>opensight serve</code>.</p>
-          </div>
-          <button type="button" class="btn btn-ghost" id="console-clear">Clear</button>
-        </header>
-
-        <div class="console-log" id="console-log" aria-live="polite" aria-label="Engine transcript"></div>
-
-        <div class="chips" id="console-quick" aria-label="Quick commands">
-          <button type="button" class="chip" data-cmd="version">version</button>
-          <button type="button" class="chip" data-cmd="inspect container">inspect container</button>
-          <button type="button" class="chip" data-cmd="inspect video">inspect video</button>
-          <button type="button" class="chip" data-cmd="inspect audio 0">inspect audio 0</button>
-          <button type="button" class="chip" data-cmd="inspect subtitle 0">inspect subtitle 0</button>
-          <button type="button" class="chip" data-cmd="captions settings">captions settings</button>
-          <button type="button" class="chip" data-cmd="loop on">loop on</button>
-          <button type="button" class="chip" data-cmd="close window">close window</button>
-        </div>
-
-        <form class="console-form" id="console-form" autocomplete="off">
-          <span class="prompt-mark" aria-hidden="true">›</span>
-          <label class="sr-only" for="console-input">Engine command</label>
-          <input id="console-input" type="text" placeholder="Type an Engine command, e.g. inspect container" spellcheck="false" autocomplete="off" autocapitalize="off">
-          <button type="submit" class="btn btn-primary" id="console-send">Send</button>
-        </form>
-      </div>
-    </section>
-
-    <!-- ============================== HDR calculator ============================== -->
-    <section class="panel" id="panel-hdr" role="tabpanel" aria-labelledby="tab-hdr" hidden>
-      <div class="hdr-layout">
-        <div class="card">
-          <header class="card-head">
-            <h3>Tone-map input</h3>
-            <span class="card-tag">BT.2020 HDR → BT.709 SDR</span>
+        <!-- Right-side Inspector dock -->
+        <aside class="inspector card" id="inspector" aria-label="Inspector">
+          <header class="insp-head">
+            <div class="insp-title-row">
+              <h2>Inspector</h2>
+              <span class="insp-doc" id="insp-doc">No document</span>
+            </div>
+            <div class="insp-tabs-row">
+              <div class="insp-tabs" role="tablist" aria-label="Inspector tabs">
+                <button type="button" class="insp-tab is-active" role="tab" aria-selected="true" data-inspector-tab="container" id="insp-tab-container" aria-controls="inspector-body" title="Container">Container</button>
+                <button type="button" class="insp-tab" role="tab" aria-selected="false" data-inspector-tab="video" id="insp-tab-video" aria-controls="inspector-body" title="Video">Video</button>
+                <button type="button" class="insp-tab" role="tab" aria-selected="false" data-inspector-tab="audio" id="insp-tab-audio" aria-controls="inspector-body" title="Audio">Audio</button>
+                <button type="button" class="insp-tab" role="tab" aria-selected="false" data-inspector-tab="subtitles" id="insp-tab-subtitles" aria-controls="inspector-body" title="Subtitles">Subtitles</button>
+                <button type="button" class="insp-tab" role="tab" aria-selected="false" data-inspector-tab="time" id="insp-tab-time" aria-controls="inspector-body" title="Time">Time</button>
+                <button type="button" class="insp-tab" role="tab" aria-selected="false" data-inspector-tab="flags" id="insp-tab-flags" aria-controls="inspector-body" title="Flags">Flags</button>
+              </div>
+              <div class="mode-toggle" role="group" aria-label="Inspector mode">
+                <button type="button" class="mode-btn is-active" id="mode-inspect" data-mode="inspect" aria-pressed="true" title="Inspect: read-only value pills">Inspect</button>
+                <button type="button" class="mode-btn" id="mode-edit" data-mode="edit" aria-pressed="false" title="Edit: change values where this build supports it">Edit</button>
+              </div>
+            </div>
           </header>
 
-          <fieldset class="segmented" id="hdr-transfer">
-            <legend class="sr-only">Transfer function</legend>
-            <label class="seg"><input type="radio" name="transfer" value="pq" checked><span>PQ · ST.2084</span></label>
-            <label class="seg"><input type="radio" name="transfer" value="hlg"><span>HLG · ARIB STD-B67</span></label>
-          </fieldset>
+          <div class="insp-body" id="inspector-body" role="tabpanel" aria-live="polite"></div>
 
-          <div class="sliders">
-            <div class="slider-row">
-              <label for="hdr-r">R</label>
-              <input type="range" id="hdr-r-range" min="0" max="1" step="0.005" value="0.75" aria-label="Red slider">
-              <input type="number" id="hdr-r" min="0" max="1" step="0.01" value="0.75" inputmode="decimal" autocomplete="off">
+          <footer class="insp-footer">
+            <button type="button" class="export-btn" id="insp-export" aria-haspopup="true" aria-expanded="false">
+              <svg class="icon" aria-hidden="true"><use href="#i-export"/></svg> Export <svg class="icon icon-caret" aria-hidden="true"><use href="#i-chevron"/></svg>
+            </button>
+            <span class="insp-footer-note" id="insp-footer-note">Export pipeline not built in this build</span>
+            <div class="export-menu" id="export-menu" role="menu" hidden>
+              <button type="button" class="menu-item" role="menuitem" disabled title="Export is not available in this build"><span class="menu-item-label">Movie…</span><span class="menu-tag">planned</span></button>
+              <button type="button" class="menu-item" role="menuitem" disabled title="Export is not available in this build"><span class="menu-item-label">Current Video Frame…</span><span class="menu-tag">planned</span></button>
+              <button type="button" class="menu-item" role="menuitem" disabled title="Export is not available in this build"><span class="menu-item-label">Flags…</span><span class="menu-tag">planned</span></button>
+              <button type="button" class="menu-item" role="menuitem" disabled title="Export is not available in this build"><span class="menu-item-label">Inspector Info…</span><span class="menu-tag">planned</span></button>
+              <div class="menu-sep"></div>
+              <button type="button" class="menu-item" role="menuitem" data-action="dock:export"><span class="menu-item-label">Open Export panel</span></button>
             </div>
-            <div class="slider-row">
-              <label for="hdr-g">G</label>
-              <input type="range" id="hdr-g-range" min="0" max="1" step="0.005" value="0.5" aria-label="Green slider">
-              <input type="number" id="hdr-g" min="0" max="1" step="0.01" value="0.5" inputmode="decimal" autocomplete="off">
-            </div>
-            <div class="slider-row">
-              <label for="hdr-b">B</label>
-              <input type="range" id="hdr-b-range" min="0" max="1" step="0.005" value="0.25" aria-label="Blue slider">
-              <input type="number" id="hdr-b" min="0" max="1" step="0.01" value="0.25" inputmode="decimal" autocomplete="off">
-            </div>
-          </div>
-
-          <div class="hdr-actions">
-            <button type="button" class="btn btn-primary" id="hdr-run">Tone map</button>
-            <span class="hdr-status" id="hdr-status" role="status"></span>
-          </div>
-
-          <div class="banner is-error hdr-error" id="hdr-error" role="alert" hidden></div>
-
-          <p class="hint hdr-hint">Inputs are normalized encoded RGB (0..1). PQ: EOTF → Reinhard → matrix → exposure → 2.2 gamma. HLG: inverse OETF → gamma adaptation → matrix → exposure → 2.2 gamma.</p>
-        </div>
-
-        <div class="card">
-          <header class="card-head">
-            <h3>Result</h3>
-            <span class="card-tag" id="hdr-mode-tag">PQ</span>
-          </header>
-
-          <div class="swatches">
-            <figure class="swatch-fig">
-              <div class="swatch" id="hdr-swatch-in"></div>
-              <figcaption><span>Input · encoded</span><span class="mono" id="hdr-in-hex">—</span></figcaption>
-            </figure>
-            <div class="swatch-arrow" aria-hidden="true">→</div>
-            <figure class="swatch-fig">
-              <div class="swatch" id="hdr-swatch-out"></div>
-              <figcaption><span>Output · SDR BT.709</span><span class="mono" id="hdr-out-hex">—</span></figcaption>
-            </figure>
-          </div>
-
-          <dl class="kv hdr-kv" id="hdr-rows"></dl>
-          <div class="hdr-config" id="hdr-config"></div>
-        </div>
+          </footer>
+        </aside>
       </div>
-    </section>
+
+      <!-- Bottom dock: panels + Tools / Diagnostics -->
+      <section class="dock card" id="dock" aria-label="Panels">
+        <div class="dock-tabs-row">
+          <div class="dock-tabs" role="tablist" aria-label="Panels and tools">
+            <button type="button" class="dock-tab is-active" role="tab" aria-selected="true" data-dock-tab="analysis" id="dock-tab-analysis">Analysis</button>
+            <button type="button" class="dock-tab" role="tab" aria-selected="false" data-dock-tab="scopes" id="dock-tab-scopes">Scopes</button>
+            <button type="button" class="dock-tab" role="tab" aria-selected="false" data-dock-tab="meters" id="dock-tab-meters">Meters</button>
+            <button type="button" class="dock-tab" role="tab" aria-selected="false" data-dock-tab="time" id="dock-tab-time">Time</button>
+            <button type="button" class="dock-tab" role="tab" aria-selected="false" data-dock-tab="export" id="dock-tab-export">Export</button>
+            <span class="dock-sep" aria-hidden="true"></span>
+            <span class="dock-group-label">Tools / Diagnostics</span>
+            <button type="button" class="dock-tab" role="tab" aria-selected="false" data-dock-tab="hdr" id="dock-tab-hdr">HDR Calculator</button>
+            <button type="button" class="dock-tab" role="tab" aria-selected="false" data-dock-tab="console" id="dock-tab-console">Engine Console</button>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" id="dock-toggle" aria-expanded="true" title="Collapse or expand the dock">Collapse</button>
+        </div>
+
+        <div class="dock-panels">
+
+          <!-- Analysis -->
+          <section class="dock-panel is-active" id="dock-panel-analysis" role="tabpanel" aria-labelledby="dock-tab-analysis">
+            <div class="panel-head">
+              <div>
+                <h3>Analysis</h3>
+                <p class="card-sub">Conflicts reported by the v1 providers. Select a row to jump to Inspector ▸ Video.</p>
+              </div>
+            </div>
+            <div id="analysis-body"></div>
+          </section>
+
+          <!-- Scopes placeholder -->
+          <section class="dock-panel" id="dock-panel-scopes" role="tabpanel" aria-labelledby="dock-tab-scopes" hidden>
+            <div class="panel-head">
+              <div>
+                <h3>Video Scopes</h3>
+                <p class="card-sub">Luma · Vector · Component Parade — placeholder surfaces; scope rendering is not built in this build.</p>
+              </div>
+              <span class="badge-planned">Planned</span>
+            </div>
+            <div class="scopes-grid">
+              <div class="scope-tile" data-scope="luma">
+                <header><span>Luma</span><small>Waveform placeholder</small></header>
+                <div class="scope-canvas scope-luma" aria-hidden="true"></div>
+                <p>Not available in this build.</p>
+              </div>
+              <div class="scope-tile" data-scope="vector">
+                <header><span>Vector</span><small>Chroma placeholder</small></header>
+                <div class="scope-canvas scope-vector" aria-hidden="true"></div>
+                <p>Not available in this build.</p>
+              </div>
+              <div class="scope-tile" data-scope="parade">
+                <header><span>Component Parade</span><small>RGB parade placeholder</small></header>
+                <div class="scope-canvas scope-parade" aria-hidden="true"></div>
+                <p>Not available in this build.</p>
+              </div>
+            </div>
+          </section>
+
+          <!-- Meters placeholder -->
+          <section class="dock-panel" id="dock-panel-meters" role="tabpanel" aria-labelledby="dock-tab-meters" hidden>
+            <div class="panel-head">
+              <div>
+                <h3>Audio Meters</h3>
+                <p class="card-sub">Peak / RMS meter placeholder — live meter data is not built in this build.</p>
+              </div>
+              <span class="badge-planned">Planned</span>
+            </div>
+            <div class="meters-wrap">
+              <div class="meter-pair" aria-hidden="true">
+                <div class="meter-scale"><span>0</span><span>-6</span><span>-12</span><span>-24</span><span>-48</span></div>
+                <div class="meter"><div class="meter-bar"></div><span>L</span></div>
+                <div class="meter"><div class="meter-bar"></div><span>R</span></div>
+              </div>
+              <div class="meters-info">
+                <p><b>No meter stream displayed.</b></p>
+                <p>Audio ▸ Send Meters / Stop Meters toggle the Engine meter flag (<code>send meters</code>, <code>stop meters</code>); a rendered meter surface is planned.</p>
+              </div>
+            </div>
+          </section>
+
+          <!-- Time dock panel -->
+          <section class="dock-panel" id="dock-panel-time" role="tabpanel" aria-labelledby="dock-tab-time" hidden>
+            <div class="panel-head">
+              <div>
+                <h3>Time</h3>
+                <p class="card-sub">Timecode readout placeholder driven by the inspected document.</p>
+              </div>
+              <span class="badge-planned">Placeholder</span>
+            </div>
+            <div class="time-panel">
+              <div class="timecode-display" id="dock-time-display">—</div>
+              <dl class="time-meta">
+                <div><dt>Source</dt><dd id="dock-time-source">—</dd></div>
+                <div><dt>Start</dt><dd id="dock-time-start">00:00:00:00</dd></div>
+                <div><dt>Duration</dt><dd id="dock-time-duration">—</dd></div>
+                <div><dt>Frame rate</dt><dd id="dock-time-fps">—</dd></div>
+              </dl>
+              <p class="placeholder-note">Live playback timecode is not available in this build; values reflect the inspected file.</p>
+            </div>
+          </section>
+
+          <!-- Export: two-beat flow placeholder -->
+          <section class="dock-panel" id="dock-panel-export" role="tabpanel" aria-labelledby="dock-tab-export" hidden>
+            <div class="panel-head">
+              <div>
+                <h3>Export</h3>
+                <p class="card-sub">Two-beat flow: Export Details (settings) → Export Progress (jobs). Disabled — the export pipeline is not built in this build.</p>
+              </div>
+              <span class="badge-planned">Planned</span>
+            </div>
+            <div class="export-flow">
+              <div class="export-beat is-disabled" id="export-beat-settings">
+                <header class="beat-head"><span class="beat-num">1</span><h4>Export Details</h4><span class="badge-planned">Disabled</span></header>
+                <p class="beat-question">Export with the following parameters?</p>
+                <div class="export-rows" id="export-rows"></div>
+                <footer class="beat-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" disabled title="Export is not available in this build">Cancel</button>
+                  <button type="button" class="btn btn-primary btn-sm" disabled title="Export is not available in this build">Export</button>
+                </footer>
+              </div>
+              <div class="export-beat-arrow" aria-hidden="true">→</div>
+              <div class="export-beat is-disabled" id="export-beat-progress">
+                <header class="beat-head"><span class="beat-num">2</span><h4>Export Progress</h4><span class="badge-planned">Disabled</span></header>
+                <div class="export-jobs-empty"><b>No export jobs.</b><span>The export pipeline is not built in this build; job rows, progress bars, Cancel and Reveal will appear here.</span></div>
+                <footer class="beat-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" disabled title="Export is not available in this build">Clear</button>
+                </footer>
+              </div>
+            </div>
+          </section>
+
+          <!-- HDR Calculator (kept from the first GUI pass) -->
+          <section class="dock-panel" id="dock-panel-hdr" role="tabpanel" aria-labelledby="dock-tab-hdr" hidden>
+            <div class="panel-head">
+              <div>
+                <h3>HDR Calculator</h3>
+                <p class="card-sub">Tone-map normalized encoded BT.2020 RGB (0..1) to SDR BT.709 using the observed OpenSight pipeline.</p>
+              </div>
+              <span class="card-tag" id="hdr-mode-tag">PQ</span>
+            </div>
+            <div class="hdr-layout">
+              <div class="hdr-controls">
+                <fieldset class="segmented" id="hdr-transfer">
+                  <legend class="sr-only">Transfer function</legend>
+                  <label class="seg"><input type="radio" name="transfer" value="pq" checked><span>PQ · ST.2084</span></label>
+                  <label class="seg"><input type="radio" name="transfer" value="hlg"><span>HLG · ARIB STD-B67</span></label>
+                </fieldset>
+                <div class="sliders">
+                  <div class="slider-row">
+                    <label for="hdr-r">R</label>
+                    <input type="range" id="hdr-r-range" min="0" max="1" step="0.005" value="0.75" aria-label="Red slider">
+                    <input type="number" id="hdr-r" min="0" max="1" step="0.01" value="0.75" inputmode="decimal" autocomplete="off">
+                  </div>
+                  <div class="slider-row">
+                    <label for="hdr-g">G</label>
+                    <input type="range" id="hdr-g-range" min="0" max="1" step="0.005" value="0.5" aria-label="Green slider">
+                    <input type="number" id="hdr-g" min="0" max="1" step="0.01" value="0.5" inputmode="decimal" autocomplete="off">
+                  </div>
+                  <div class="slider-row">
+                    <label for="hdr-b">B</label>
+                    <input type="range" id="hdr-b-range" min="0" max="1" step="0.005" value="0.25" aria-label="Blue slider">
+                    <input type="number" id="hdr-b" min="0" max="1" step="0.01" value="0.25" inputmode="decimal" autocomplete="off">
+                  </div>
+                </div>
+                <div class="hdr-actions">
+                  <button type="button" class="btn btn-primary" id="hdr-run">Tone map</button>
+                  <span class="hdr-status" id="hdr-status" role="status"></span>
+                </div>
+                <div class="banner is-error hdr-error" id="hdr-error" role="alert" hidden></div>
+                <p class="hint hdr-hint">PQ: EOTF → Reinhard → matrix → exposure → 2.2 gamma. HLG: inverse OETF → gamma adaptation → matrix → exposure → 2.2 gamma.</p>
+              </div>
+              <div class="hdr-result">
+                <div class="swatches">
+                  <figure class="swatch-fig">
+                    <div class="swatch" id="hdr-swatch-in"></div>
+                    <figcaption><span>Input · encoded</span><span class="mono" id="hdr-in-hex">—</span></figcaption>
+                  </figure>
+                  <div class="swatch-arrow" aria-hidden="true">→</div>
+                  <figure class="swatch-fig">
+                    <div class="swatch" id="hdr-swatch-out"></div>
+                    <figcaption><span>Output · SDR BT.709</span><span class="mono" id="hdr-out-hex">—</span></figcaption>
+                  </figure>
+                </div>
+                <dl class="kv hdr-kv" id="hdr-rows"></dl>
+                <div class="hdr-config" id="hdr-config"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Engine Console (kept from the first GUI pass) -->
+          <section class="dock-panel" id="dock-panel-console" role="tabpanel" aria-labelledby="dock-tab-console" hidden>
+            <div class="panel-head">
+              <div>
+                <h3>Engine Console</h3>
+                <p class="card-sub">Plain-text commands dispatched by the Engine protocol — the same dispatcher as <code>opensight engine</code> and <code>opensight serve</code>.</p>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="console-clear">Clear</button>
+            </div>
+            <div class="console-log" id="console-log" aria-live="polite" aria-label="Engine transcript"></div>
+            <div class="chips" id="console-quick" aria-label="Quick commands">
+              <button type="button" class="chip" data-cmd="version">version</button>
+              <button type="button" class="chip" data-cmd="inspect container">inspect container</button>
+              <button type="button" class="chip" data-cmd="inspect video">inspect video</button>
+              <button type="button" class="chip" data-cmd="captions settings">captions settings</button>
+              <button type="button" class="chip" data-cmd="loop on">loop on</button>
+              <button type="button" class="chip" data-cmd="close window">close window</button>
+            </div>
+            <form class="console-form" id="console-form" autocomplete="off">
+              <span class="prompt-mark" aria-hidden="true">›</span>
+              <label class="sr-only" for="console-input">Engine command</label>
+              <input id="console-input" type="text" placeholder="Type an Engine command, e.g. inspect container" spellcheck="false" autocomplete="off" autocapitalize="off">
+              <button type="submit" class="btn btn-primary" id="console-send">Send</button>
+            </form>
+          </section>
+        </div>
+      </section>
+    </div>
   </main>
 
-  <footer class="footer">
-    <span>OpenSight <span id="footer-version">—</span> · clean-room media engine</span>
-    <span>Loopback only · 127.0.0.1 · no external requests</span>
+  <!-- Status strip / toast: menu command replies land here. -->
+  <footer class="status-strip" id="status-strip" role="status" aria-live="polite" data-kind="info">
+    <div class="status-left">
+      <span class="status-icon" id="status-icon" aria-hidden="true"><svg class="icon"><use href="#i-info"/></svg></span>
+      <span class="status-message" id="status-message">Ready.</span>
+    </div>
+    <div class="status-right">
+      <span id="status-doc">No document</span>
+      <span class="status-sep">·</span>
+      <span>OpenSight <span id="footer-version">—</span></span>
+      <span class="status-sep">·</span>
+      <span>Loopback only · 127.0.0.1</span>
+    </div>
   </footer>
 
   <script src="/ui/app.js" defer></script>

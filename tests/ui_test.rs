@@ -607,3 +607,290 @@ fn cli_ui_serves_preloaded_file_and_validates_arguments() {
     let _ = child.wait();
     let _ = std::fs::remove_file(&mp4);
 }
+
+// ---------------------------------------------------------------------------
+// Layout / functional-partition alignment (menu spine, Inspector tabs, panels)
+// ---------------------------------------------------------------------------
+
+fn slice_between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let from = text.find(start).unwrap_or_else(|| panic!("missing start marker: {start}"));
+    let rest = &text[from + start.len()..];
+    let to = rest.find(end).unwrap_or_else(|| panic!("missing end marker: {end}"));
+    &rest[..to]
+}
+
+#[test]
+fn layout_contains_menu_spine_inspector_tabs_and_panels() {
+    let combined = format!("{INDEX_HTML}\n{APP_JS}");
+
+    // 9-menu spine: File, Edit, View, Playback, Audio, Subtitles, Window, Help, Tools.
+    let spine = slice_between(APP_JS, "const MENU_SPINE = [", "\n  ];");
+    assert_eq!(spine.matches("{ id: '").count(), 9, "MENU_SPINE must define exactly 9 top-level menus");
+    for menu in ["File", "Edit", "View", "Playback", "Audio", "Subtitles", "Window", "Help", "Tools"] {
+        assert!(spine.contains(&format!("label: '{menu}'")), "top-level menu {menu} missing");
+    }
+    assert!(INDEX_HTML.contains("id=\"menubar\""), "menubar mount missing");
+
+    // Evidence-compatible menu groups and entries inside the spine.
+    for label in [
+        "Open File…",
+        "Open Recent",
+        "Close Window",
+        "Stop Server",
+        "Inspect",
+        "Allow Editing",
+        "Control",
+        "Overlay Badges",
+        "Loop On",
+        "Loop Trim On",
+        "Send Meters",
+        "Show Subtitles / Closed Captions",
+        "CEA-608 CC 1",
+        "CEA-708 Service 1",
+        "Teletext Page 100",
+        "Show Welcome Screen",
+        "Show Inspector",
+        "Show Analysis",
+        "Show Video Scopes",
+        "Show Audio Meters",
+        "Show Timecode",
+        "Show Export",
+        "Show HDR Calculator",
+        "Show Engine Console",
+        "Diagnostics",
+        "About OpenSight",
+    ] {
+        assert!(spine.contains(label), "menu entry {label} missing from MENU_SPINE");
+    }
+
+    // Runnable menu items map onto real Engine protocol commands; unbuilt ones stay marked planned.
+    for command in [
+        "close window",
+        "stop server",
+        "play",
+        "pause",
+        "reverse",
+        "slow forward",
+        "slow backward",
+        "step forward",
+        "step backward",
+        "skip forward 1",
+        "skip backward 1",
+        "skip forward 10",
+        "skip backward 10",
+        "next chapter",
+        "previous chapter",
+        "next flag",
+        "previous flag",
+        "jump to start",
+        "jump to end",
+        "loop on",
+        "loop off",
+        "loop trim on",
+        "loop trim off",
+        "send audio",
+        "stop audio",
+        "send meters",
+        "stop meters",
+        "captions on",
+        "captions off",
+        "captions settings",
+        "captions cea-608 cc 1",
+        "captions cea-708 service 1",
+        "captions teletext page 100",
+        "inspect subtitle 0",
+        "gutters on",
+        "gutters off",
+        "version",
+    ] {
+        assert!(
+            spine.contains(&format!("command: '{command}'")),
+            "runnable Engine command {command} missing from MENU_SPINE"
+        );
+    }
+    assert!(spine.contains("planned: true"), "planned menu items must be marked");
+
+    // Inspector: 6 tabs + Inspect/Edit toggle in the static HTML.
+    for (slug, label) in [
+        ("container", "Container"),
+        ("video", "Video"),
+        ("audio", "Audio"),
+        ("subtitles", "Subtitles"),
+        ("time", "Time"),
+        ("flags", "Flags"),
+    ] {
+        assert!(
+            INDEX_HTML.contains(&format!("data-inspector-tab=\"{slug}\"")),
+            "inspector tab {label} missing"
+        );
+        assert!(INDEX_HTML.contains(&format!(">{label}</button>")), "inspector tab label {label} missing");
+    }
+    assert!(INDEX_HTML.contains("id=\"mode-inspect\"") && INDEX_HTML.contains(">Inspect</button>"));
+    assert!(INDEX_HTML.contains("id=\"mode-edit\"") && INDEX_HTML.contains(">Edit</button>"));
+
+    // Inspector section, row, table and empty-state names from the layout outline.
+    for name in [
+        "File",
+        "Metadata",
+        "Secondary Audio",
+        "Secondary Subtitles",
+        "Video Properties",
+        "AudioDetails",
+        "SubtitleDetails",
+        "Timecode",
+        "Trim",
+        "Chapters",
+        "AudioTrackTable",
+        "MetadataTable",
+        "TimecodeTable",
+        "ChaptersTable",
+        "FlagsTable",
+        "VideoMetadataTable",
+        "AudioMetadataTable",
+        "SubtitleMetadataTable",
+        "FileTabMetadataTable",
+        "Engine Session Edit",
+        "No Video",
+        "No Audio",
+        "No Subtitles",
+        "No Selection",
+        "No flags reported.",
+        "No chapters reported.",
+    ] {
+        assert!(combined.contains(name), "inspector section/table/state name {name} missing");
+    }
+
+    // Dock panels, placeholders, Export two-beat flow and Tools/Diagnostics tabs.
+    for panel in [
+        "Analysis",
+        "Scopes",
+        "Meters",
+        "Export",
+        "HDR Calculator",
+        "Engine Console",
+        "Tools / Diagnostics",
+        "Video Scopes",
+        "Audio Meters",
+        "Luma",
+        "Vector",
+        "Component Parade",
+        "Export Details",
+        "Export Progress",
+        "Export with the following parameters?",
+        "Restrictions:",
+        "Clear",
+        "No document to analyze.",
+        "issue(s) found",
+        "Conflicts",
+        "Description",
+    ] {
+        assert!(combined.contains(panel), "panel/label {panel} missing from the embedded assets");
+    }
+
+    // Exactly 14 conflict badges in the Video tab, each wired to the Analysis tab.
+    let conflicts = slice_between(APP_JS, "const CONFLICTS = [", "\n  ];");
+    assert_eq!(conflicts.matches("{ id: '").count(), 14, "expected exactly 14 conflict badges");
+    for label in [
+        "Bit Rate",
+        "Bit Depth",
+        "Chroma Subsampling",
+        "Color Space",
+        "Color Primaries",
+        "Matrix Coefficients",
+        "Transfer Characteristics",
+        "Range",
+        "Alpha Channel",
+        "Language",
+        "Duration",
+        "Frame Rate & Field Order",
+        "Clean Aperture",
+        "Pixel Aspect Ratio",
+    ] {
+        assert!(conflicts.contains(label), "conflict badge {label} missing");
+    }
+    assert!(APP_JS.contains("conflictBadge("), "conflict badge renderer missing");
+    assert!(APP_JS.contains("setDockTab('analysis')"), "conflict badge must jump to the Analysis tab");
+
+    // Welcome / empty state: recents in localStorage + HDR/Engine shortcuts.
+    assert!(INDEX_HTML.contains("id=\"welcome-view\""), "welcome view missing");
+    assert!(INDEX_HTML.contains("id=\"welcome-form\""), "welcome open form missing");
+    assert!(INDEX_HTML.contains("id=\"recents-list\"") && INDEX_HTML.contains("Recent Media"));
+    assert!(INDEX_HTML.contains("id=\"welcome-hdr\"") && INDEX_HTML.contains("id=\"welcome-console\""));
+    assert!(APP_JS.contains("opensight.recentFiles") && APP_JS.contains("localStorage"));
+}
+
+#[test]
+fn state_route_includes_engine_session_summary_and_file_timestamps() {
+    let mp4 = temp_file("engine_summary", "mp4", &sample_mp4());
+    let mp4_str = mp4.to_str().unwrap().to_string();
+    let mut state = UiState::new();
+
+    // Before any document: the engine summary is still present with defaults.
+    let s = body_json(&state.handle(&get("/api/state")));
+    assert_eq!(s["engine"]["document_open"], false);
+    assert!(s["engine"]["document"].is_null());
+    assert_eq!(s["engine"]["captions"]["enabled"], false);
+    assert_eq!(s["engine"]["captions"]["kind"], "CEA-608");
+    assert_eq!(s["engine"]["loop_on"], false);
+    assert_eq!(s["engine"]["gutters"], false);
+    assert_eq!(s["engine"]["streaming_audio"], false);
+    assert_eq!(s["engine"]["streaming_meters"], false);
+
+    // Inspecting attaches file timestamps and populates the Engine document summary.
+    let resp = state.handle(&post("/api/inspect", json!({ "path": mp4_str })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    let v = body_json(&resp);
+    assert!(v["file modified unix"].as_u64().is_some(), "modified timestamp missing: {v}");
+    assert!(v["file created unix"].as_u64().is_some(), "created timestamp missing: {v}");
+    let s = body_json(&state.handle(&get("/api/state")));
+    assert_eq!(s["document"]["file modified unix"], v["file modified unix"]);
+    let eng = &s["engine"];
+    assert_eq!(eng["document_open"], true);
+    assert_eq!(eng["document"]["path"], mp4_str);
+    assert_eq!(eng["document"]["duration_millis"], 3000);
+    assert_eq!(eng["document"]["video"]["time_scale"], 600);
+    assert_eq!(eng["document"]["video"]["frame_count"], 90000);
+    assert_eq!(eng["document"]["video"]["display_width"], 1920);
+    assert_eq!(eng["document"]["video"]["display_height"], 1080);
+    assert_eq!(eng["document"]["audio"], json!(["Audio 1"]));
+    assert_eq!(eng["document"]["subtitles"], json!(["Subtitle 1"]));
+
+    // Engine commands alter the session summary without dropping the inspected document.
+    for command in [
+        "loop on",
+        "captions on",
+        "captions cea-708 service 1",
+        "send meters",
+        "gutters on",
+        "video size 1280 720",
+        "video crop 10 20 30 40",
+    ] {
+        let resp = state.handle(&post("/api/command", json!({ "command": command })));
+        assert_eq!(resp.status, 200, "{command}: {}", body_text(&resp));
+    }
+    let s = body_json(&state.handle(&get("/api/state")));
+    let eng = &s["engine"];
+    assert_eq!(eng["loop_on"], true);
+    assert_eq!(eng["captions"]["enabled"], true);
+    assert_eq!(eng["captions"]["kind"], "CEA-708");
+    assert_eq!(eng["captions"]["channel"], 10);
+    assert_eq!(eng["streaming_meters"], true);
+    assert_eq!(eng["gutters"], true);
+    assert_eq!(eng["document"]["video"]["display_width"], 1280);
+    assert_eq!(eng["document"]["video"]["display_height"], 720);
+    assert_eq!(eng["document"]["video"]["crop_left"], 10);
+    assert_eq!(eng["document"]["video"]["crop_top"], 20);
+    assert_eq!(eng["document"]["video"]["crop_right"], 30);
+    assert_eq!(eng["document"]["video"]["crop_bottom"], 40);
+    assert_eq!(s["document_open"], true);
+    assert_eq!(s["document"]["format"], "ISO-BMFF");
+
+    // `video revert` resets the crop values in the summary.
+    state.handle(&post("/api/command", json!({ "command": "video revert" })));
+    let s = body_json(&state.handle(&get("/api/state")));
+    assert_eq!(s["engine"]["document"]["video"]["crop_left"], 0);
+    assert_eq!(s["engine"]["document"]["video"]["crop_bottom"], 0);
+    assert_eq!(s["engine"]["document"]["video"]["display_width"], 1280);
+
+    let _ = std::fs::remove_file(&mp4);
+}

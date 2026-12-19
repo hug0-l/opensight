@@ -7,7 +7,8 @@
 //!
 //! Routes:
 //! * `GET /`, `GET /ui/app.js`, `GET /ui/style.css` — embedded assets.
-//! * `GET /api/state` — product/version, open-document summary, analysis findings.
+//! * `GET /api/state` — product/version, open-document summary, analysis findings and
+//!   the Engine session summary (`engine`: video props, tracks, captions, flags, port).
 //! * `POST /api/inspect` `{"path": "..."}` — probe + analyse a local file.
 //! * `POST /api/command` `{"command": "..."}` — `Engine::handle_text` replies.
 //! * `POST /api/hdr` `{"transfer": "pq|hlg", "rgb": [r, g, b]}` — tone-map report.
@@ -147,8 +148,23 @@ impl UiState {
         }
         let bytes = std::fs::read(path)
             .map_err(|e| ApiError::new(404, format!("cannot read {path}: {e}")))?;
-        let inspect =
+        let mut inspect =
             inspect_json(path, &bytes).map_err(|e| ApiError::new(422, format!("{e} ({path})")))?;
+        // File timestamps back the Inspector ▸ Container ▸ File section (Created / Modified).
+        if let Ok(meta) = std::fs::metadata(path) {
+            if let Some(obj) = inspect.as_object_mut() {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(secs) = modified.duration_since(std::time::UNIX_EPOCH) {
+                        obj.insert("file modified unix".into(), json!(secs.as_secs()));
+                    }
+                }
+                if let Ok(created) = meta.created() {
+                    if let Ok(secs) = created.duration_since(std::time::UNIX_EPOCH) {
+                        obj.insert("file created unix".into(), json!(secs.as_secs()));
+                    }
+                }
+            }
+        }
         let analysis = analysis_report(path, &bytes);
         // The Engine console operates on the same document the inspector shows.
         self.engine.set_document(Engine::document_from_bytes(path, &bytes));
@@ -158,8 +174,10 @@ impl UiState {
         Ok(payload)
     }
 
-    /// `GET /api/state` body: product/version, open-document summary and analysis.
+    /// `GET /api/state` body: product/version, open-document summary, analysis findings
+    /// and the Engine session summary (`"engine"`).
     pub fn state_json(&self) -> Value {
+        let engine = self.engine_json();
         match &self.loaded {
             Some(l) => json!({
                 "product": PRODUCT,
@@ -167,6 +185,7 @@ impl UiState {
                 "document_open": true,
                 "document": l.inspect.clone(),
                 "analysis": l.analysis.clone(),
+                "engine": engine,
             }),
             None => json!({
                 "product": PRODUCT,
@@ -174,8 +193,51 @@ impl UiState {
                 "document_open": false,
                 "document": Value::Null,
                 "analysis": Value::Null,
+                "engine": engine,
             }),
         }
+    }
+
+    /// Engine session summary for the GUI: document video props, track labels, caption
+    /// state, stream/loop/gutter toggles and server port.
+    fn engine_json(&self) -> Value {
+        let document = self.engine.document().map(|d| {
+            json!({
+                "path": d.path,
+                "duration_millis": d.duration_millis,
+                "video": {
+                    "encoded_width": d.video.encoded_width,
+                    "encoded_height": d.video.encoded_height,
+                    "display_width": d.video.display_width,
+                    "display_height": d.video.display_height,
+                    "crop_left": d.video.crop_left,
+                    "crop_top": d.video.crop_top,
+                    "crop_right": d.video.crop_right,
+                    "crop_bottom": d.video.crop_bottom,
+                    "frame_count": d.video.frame_count,
+                    "duration_millis": d.video.duration_millis,
+                    "time_scale": d.video.time_scale,
+                },
+                "audio": d.audio.iter().map(|t| t.label.clone()).collect::<Vec<_>>(),
+                "subtitles": d.subtitles.iter().map(|t| t.label.clone()).collect::<Vec<_>>(),
+            })
+        });
+        let document_open = document.is_some();
+        json!({
+            "document_open": document_open,
+            "document": document,
+            "captions": {
+                "enabled": self.engine.captions.enabled,
+                "kind": self.engine.captions.kind,
+                "channel": self.engine.captions.channel,
+            },
+            "streaming_audio": self.engine.streaming_audio,
+            "streaming_meters": self.engine.streaming_meters,
+            "loop_on": self.engine.loop_on,
+            "loop_trim": self.engine.loop_trim,
+            "gutters": self.engine.gutters,
+            "server_port": self.engine.server_port(),
+        })
     }
 
     /// Route one parsed request to an embedded asset, the API, or the Engine.
