@@ -73,11 +73,25 @@ pub fn probe_json(path: &str) -> Result<Value, String> {
 }
 
 /// Extract one video frame as an image file at `at_secs` (e.g. PNG/JPEG by extension).
-pub fn extract_frame(input: &str, output: &str, at_secs: f64) -> Result<(), String> {
+/// When `scale` is in `(0, 1]` the frame is downscaled with FFmpeg's `scale` filter.
+pub fn extract_frame_scaled(input: &str, output: &str, at_secs: f64, scale: Option<f64>) -> Result<(), String> {
+    if let Some(s) = scale {
+        if !s.is_finite() || s <= 0.0 || s > 1.0 {
+            return Err("frame scale must be a finite number in (0, 1]".into());
+        }
+    }
     let t = format!("{at_secs:.3}");
-    let out = Command::new(ffmpeg_bin())
-        .args(["-y", "-v", "error", "-ss", &t, "-i", input, "-frames:v", "1"])
-        .arg(output)
+    let mut cmd = Command::new(ffmpeg_bin());
+    cmd.args(["-y", "-v", "error", "-ss", &t, "-i", input]);
+    if let Some(s) = scale {
+        if s < 1.0 {
+            let vf = format!("scale=trunc(iw*{s:.6}):trunc(ih*{s:.6})");
+            cmd.args(["-vf", &vf]);
+        }
+    }
+    cmd.args(["-frames:v", "1"]);
+    cmd.arg(output);
+    let out = cmd
         .output()
         .map_err(|e| format!("ffmpeg not runnable: {e}"))?;
     if !out.status.success() {
@@ -87,11 +101,26 @@ pub fn extract_frame(input: &str, output: &str, at_secs: f64) -> Result<(), Stri
     Ok(())
 }
 
+/// Extract one video frame at `at_secs` (no scaling).
+pub fn extract_frame(input: &str, output: &str, at_secs: f64) -> Result<(), String> {
+    extract_frame_scaled(input, output, at_secs, None)
+}
+
 /// Extract one video frame at `at_secs` and return the PNG bytes. Uses a unique
 /// temporary file that is always removed before returning.
 pub fn extract_frame_png(input: &str, at_secs: f64) -> Result<Vec<u8>, String> {
+    extract_frame_png_scaled(input, at_secs, None)
+}
+
+/// Like [`extract_frame_png`] with an optional downscale factor in `(0, 1]`.
+pub fn extract_frame_png_scaled(input: &str, at_secs: f64, scale: Option<f64>) -> Result<Vec<u8>, String> {
     if !at_secs.is_finite() || at_secs < 0.0 {
         return Err("frame time must be a finite non-negative number of seconds".into());
+    }
+    if let Some(s) = scale {
+        if !s.is_finite() || s <= 0.0 || s > 1.0 {
+            return Err("frame scale must be a finite number in (0, 1]".into());
+        }
     }
     let seq = FRAME_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let stamp = std::time::SystemTime::now()
@@ -103,7 +132,7 @@ pub fn extract_frame_png(input: &str, at_secs: f64) -> Result<Vec<u8>, String> {
     let tmp_str = tmp
         .to_str()
         .ok_or_else(|| "temporary frame path is not valid UTF-8".to_string())?;
-    let extracted = extract_frame(input, tmp_str, at_secs);
+    let extracted = extract_frame_scaled(input, tmp_str, at_secs, scale);
     let result = match extracted {
         Ok(()) => std::fs::read(&tmp).map_err(|e| format!("cannot read extracted frame: {e}")),
         Err(e) => Err(e),
@@ -145,6 +174,23 @@ pub fn transcode_hw(
     opts: &crate::hwaccel::EncodeOptions,
     explicit_encoder: Option<&str>,
 ) -> Result<Value, String> {
+    transcode_hw_ex(input, output, extra_args, opts, explicit_encoder, None)
+}
+
+/// Like [`transcode_hw`] with an optional hardware decode API (`-hwaccel <api>`
+/// such as `auto`, `d3d11va`, `dxva2` or `vaapi`). The decode attempt is
+/// validated at runtime: when FFmpeg rejects the hardware decode path the
+/// encode is retried with CPU decoding (and, unless `force_gpu` is set, the CPU
+/// encoder fallback still applies). The report carries a `hw_decode` object
+/// with `requested`, `used`, `fallback` and `attempts`.
+pub fn transcode_hw_ex(
+    input: &str,
+    output: &str,
+    extra_args: &[String],
+    opts: &crate::hwaccel::EncodeOptions,
+    explicit_encoder: Option<&str>,
+    hw_decode: Option<&str>,
+) -> Result<Value, String> {
     let mut eff = opts.clone();
     if let Some(ex) = explicit_encoder {
         if !ex.trim().is_empty() {
@@ -152,84 +198,108 @@ pub fn transcode_hw(
         }
     }
     let codec = crate::hwaccel::requested_codec(&eff).unwrap_or_else(|| "h264".to_string());
-    let (mut encoder, mut hardware, mut vendor) = crate::hwaccel::resolve_encoder(&codec, &eff)?;
+    let (encoder, hardware, vendor) = crate::hwaccel::resolve_encoder(&codec, &eff)?;
     let has_extra_vcodec = extra_args
         .iter()
         .any(|a| a == "-c:v" || a == "-vcodec" || a == "-codec:v");
     let inject = !has_extra_vcodec;
-    let _slot = crate::hwaccel::acquire_job(&encoder, eff.threads, None)?;
-    let run = |encoder: &str, hardware: bool| -> Result<(), String> {
-        let encoder_extras = eff.encoder_args(encoder)?;
-        let mut args: Vec<String> = vec![
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-y".into(),
-        ];
-        args.extend(eff.global_args());
-        args.push("-i".into());
-        args.push(input.to_string());
-        args.extend(extra_args.iter().cloned());
-        if inject {
-            args.extend(["-c:v".into(), encoder.to_string()]);
-            args.extend(encoder_extras);
-            if !hardware && (encoder == "libx264" || encoder == "libx265") {
-                args.extend(["-preset".into(), "veryfast".into(), "-pix_fmt".into(), "yuv420p".into()]);
-            }
-            if let Some(bitrate) = &eff.bitrate {
-                args.extend([
-                    "-b:v".into(),
-                    bitrate.clone(),
-                    "-maxrate".into(),
-                    bitrate.clone(),
-                    "-bufsize".into(),
-                    bitrate.clone(),
-                ]);
-            }
-            let has_audio = extra_args
-                .iter()
-                .any(|a| a == "-c:a" || a == "-acodec" || a == "-codec:a" || a == "-an");
-            if !has_audio {
-                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
-            }
-        }
-        args.extend(["-threads".into(), eff.threads.max(1).to_string()]);
-        args.push(output.to_string());
-        let mut cmd = Command::new(ffmpeg_bin());
-        cmd.args(&args);
-        crate::hwaccel::apply_low_priority(&mut cmd, eff.low_priority);
-        let out = cmd
-            .output()
-            .map_err(|e| format!("ffmpeg not runnable: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("ffmpeg failed: {}", err.trim()));
-        }
-        Ok(())
-    };
-    let mut used_encoder = encoder.clone();
-    let mut used_hw = hardware;
-    let mut used_vendor = vendor.clone();
-    if let Err(first_err) = run(&used_encoder, used_hw) {
-        if inject && used_hw && !eff.force_gpu {
-            used_encoder = crate::hwaccel::cpu_encoder(&codec).to_string();
-            used_hw = false;
-            used_vendor = "cpu".into();
-            run(&used_encoder, used_hw)?;
-        } else {
-            return Err(first_err);
+    let mut encode_candidates: Vec<(String, bool, String)> = vec![(encoder, hardware, vendor)];
+    if inject && hardware && !eff.force_gpu {
+        let cpu = crate::hwaccel::cpu_encoder(&codec).to_string();
+        if !encode_candidates.iter().any(|(name, _, _)| *name == cpu) {
+            encode_candidates.push((cpu, false, "cpu".into()));
         }
     }
+    let requested_decode = hw_decode.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+    let mut decode_candidates: Vec<Option<String>> = Vec::new();
+    if let Some(api) = requested_decode {
+        decode_candidates.push(Some(api.to_string()));
+        decode_candidates.push(None);
+    } else {
+        decode_candidates.push(None);
+    }
+    let mut attempts: u32 = 0;
+    let mut last_err: Option<String> = None;
+    let mut chosen: Option<(String, bool, String, Option<String>)> = None;
+    'outer: for dec in &decode_candidates {
+        for (enc, is_hw, vend) in &encode_candidates {
+            attempts += 1;
+            let _slot = match crate::hwaccel::acquire_job(enc, eff.threads, None) {
+                Ok(slot) => slot,
+                Err(e) => {
+                    if e.starts_with("capacity:") {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            let encoder_extras = eff.encoder_args(enc)?;
+            let mut args: Vec<String> = vec![
+                "-hide_banner".into(),
+                "-loglevel".into(),
+                "error".into(),
+                "-y".into(),
+            ];
+            args.extend(eff.global_args());
+            if let Some(api) = dec {
+                args.push("-hwaccel".into());
+                args.push(api.clone());
+            }
+            args.push("-i".into());
+            args.push(input.to_string());
+            args.extend(extra_args.iter().cloned());
+            if inject {
+                args.extend(["-c:v".into(), enc.clone()]);
+                args.extend(encoder_extras);
+                if !*is_hw && (enc == "libx264" || enc == "libx265") {
+                    args.extend(["-preset".into(), "veryfast".into(), "-pix_fmt".into(), "yuv420p".into()]);
+                }
+                if let Some(bitrate) = &eff.bitrate {
+                    args.extend([
+                        "-b:v".into(), bitrate.clone(), "-maxrate".into(), bitrate.clone(),
+                        "-bufsize".into(), bitrate.clone(),
+                    ]);
+                }
+                let has_audio = extra_args
+                    .iter()
+                    .any(|a| a == "-c:a" || a == "-acodec" || a == "-codec:a" || a == "-an");
+                if !has_audio {
+                    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
+                }
+            }
+            args.extend(["-threads".into(), eff.threads.max(1).to_string()]);
+            args.push(output.to_string());
+            let mut cmd = Command::new(ffmpeg_bin());
+            cmd.args(&args);
+            crate::hwaccel::apply_low_priority(&mut cmd, eff.low_priority);
+            match cmd.output() {
+                Ok(out) if out.status.success() => {
+                    chosen = Some((enc.clone(), *is_hw, vend.clone(), dec.clone()));
+                    drop(_slot);
+                    break 'outer;
+                }
+                Ok(out) => {
+                    let err = format!("ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+                    last_err = Some(err);
+                }
+                Err(e) => {
+                    last_err = Some(format!("ffmpeg not runnable: {e}"));
+                }
+            }
+            let _ = std::fs::remove_file(output);
+        }
+    }
+    let Some((used_encoder, used_hw, used_vendor, used_decode)) = chosen else {
+        return Err(last_err.unwrap_or_else(|| "ffmpeg failed".into()));
+    };
     let size = std::fs::metadata(output).ok().map(|m| m.len());
-    encoder = used_encoder.clone();
-    hardware = used_hw;
-    vendor = used_vendor.clone();
     Ok(json!({
         "size": size,
         "codec": codec,
-        "encoder": if inject { encoder } else { "custom-args".into() },
-        "vendor": if inject { vendor } else { "custom".into() },
-        "hardware": inject && hardware,
+        "encoder": if inject { used_encoder } else { "custom-args".into() },
+        "vendor": if inject { used_vendor } else { "custom".into() },
+        "hardware": inject && used_hw,
         "force_gpu": eff.force_gpu,
         "prefer": eff.prefer,
         "device": eff.device,
@@ -237,7 +307,67 @@ pub fn transcode_hw(
         "filter_threads": eff.filter_threads,
         "max_jobs": crate::hwaccel::max_jobs(),
         "low_priority": eff.low_priority,
+        "hw_decode": {
+            "requested": requested_decode,
+            "used": used_decode,
+            "fallback": requested_decode.is_some() && used_decode.is_none(),
+            "attempts": attempts,
+        },
     }))
+}
+
+/// Decode `input` (which must exist) and remux/convert to `output`, optionally
+/// trying `-hwaccel <api>` before falling back to CPU decoding at runtime.
+pub fn transcode_with_decode(
+    input: &str,
+    output: &str,
+    extra_args: &[String],
+    hw_decode: Option<&str>,
+) -> Result<Value, String> {
+    let requested = hw_decode.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
+    let mut candidates: Vec<Option<String>> = Vec::new();
+    if let Some(api) = requested {
+        candidates.push(Some(api.to_string()));
+        candidates.push(None);
+    } else {
+        candidates.push(None);
+    }
+    let mut attempts: u32 = 0;
+    let mut last_err: Option<String> = None;
+    for dec in &candidates {
+        attempts += 1;
+        let mut cmd = Command::new(ffmpeg_bin());
+        cmd.args(["-y", "-v", "error"]);
+        if let Some(api) = dec {
+            cmd.args(["-hwaccel", api.as_str()]);
+        }
+        cmd.arg("-i").arg(input);
+        cmd.args(extra_args);
+        cmd.arg(output);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let size = std::fs::metadata(output).ok().map(|m| m.len());
+                return Ok(json!({
+                    "size": size,
+                    "hw_decode": {
+                        "requested": requested,
+                        "used": dec,
+                        "fallback": requested.is_some() && dec.is_none(),
+                        "attempts": attempts,
+                    },
+                }));
+            }
+            Ok(out) => {
+                let err = format!("ffmpeg failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+                last_err = Some(err);
+            }
+            Err(e) => {
+                last_err = Some(format!("ffmpeg not runnable: {e}"));
+            }
+        }
+        let _ = std::fs::remove_file(output);
+    }
+    Err(last_err.unwrap_or_else(|| "ffmpeg failed".into()))
 }
 
 /// CPU tone-map options for the transcode path.

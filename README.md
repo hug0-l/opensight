@@ -260,6 +260,28 @@ inspected at startup). `ui/index.html`, `ui/app.js` and `ui/style.css` are embed
   output) and Engine Console (transcript, quick chips, history) from the first GUI pass are kept
   with the same IDs and API calls.
 
+### Follow-up feature notes
+
+- **New Test Signal** (`File ▸ New Test Signal…`): Video/Audio/Duration sections with inline
+  validation; native frame renderer plus FFmpeg encode to MP4/MOV, MPEG-TS or native PCM WAV.
+  Overlays include frame counter, moving rectangle, noise, random rectangles, picture
+  properties, burned-in timecode text and a standards-compliant QR Code (byte mode, ECC L,
+  versions 1–9) carrying `OPENSIGHT <timecode>`.
+- **Async export jobs** (`POST /api/export/start`, `GET /api/export/jobs`,
+  `GET /api/export/status?id=`, `POST /api/export/cancel`, `POST /api/export/clear`):
+  Export Progress polls real server-side job status/progress; Cancel kills the FFmpeg child
+  process and removes the partial output; Reveal opens the file location; Clear drops
+  finished jobs. The synchronous `POST /api/transcode` contract is unchanged.
+- **Hardware preferences**: Display ▸ hardware decode/render toggles are sent on export
+  requests as `hw_decode` (`-hwaccel auto|d3d11va|dxva2|vaapi|cuda|qsv`) and hardware encoder
+  selection (`hwaccel`/`codec`/`prefer`), validated at runtime with CPU decode/encode fallback.
+  Decode scale and reduced-scale playback add `scale=1/N` to `/api/frame` URLs and requests.
+- **Session export overrides** (Inspector ▸ Edit ▸ Export Overrides): video codec, bitrate,
+  bit depth, chroma subsampling, alpha, duration, frame rate and container are stored in
+  `edits.export_overrides` via `POST /api/document/edit` and applied to export/transcode
+  arguments (`/api/transcode` and `/api/export/start` also accept an `overrides` object).
+  Probe values stay read-only; overrides are session-only and not written into media files.
+
 ### API
 
 | Route | Purpose |

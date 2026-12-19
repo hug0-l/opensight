@@ -624,6 +624,7 @@
           <legend>Logging</legend>
           <label class="pref-row pref-check"><input type="checkbox" id="pref-log-transfer"><span>Log transfer and export activity in the status strip</span></label>
         </fieldset>
+        <p class="pref-note">Decode scale and reduced-scale playback downscale <code>/api/frame</code> extraction and current-frame previews via <code>scale=1/N</code>. Hardware toggles are sent with export/transcode requests (<code>hw_decode</code> and hardware encoder preference); FFmpeg falls back to CPU when the hardware path is unavailable.</p>
       </div>
 
       <div class="pref-panel" data-pref-panel="audio" id="pref-panel-audio" role="tabpanel" aria-labelledby="pref-tab-audio" hidden>
@@ -771,6 +772,7 @@
             <label class="pref-check-inline"><input type="checkbox" id="signal-overlay-random_rectangles" value="random_rectangles"><span>Random rectangles</span></label>
             <label class="pref-check-inline"><input type="checkbox" id="signal-overlay-picture_properties" value="picture_properties" checked><span>Picture properties</span></label>
             <label class="pref-check-inline"><input type="checkbox" id="signal-overlay-timecode" value="timecode" checked><span>Timecode text</span></label>
+            <label class="pref-check-inline"><input type="checkbox" id="signal-overlay-qr" value="qr" checked><span>QR code (timecode payload)</span></label>
           </fieldset>
         </div>
       </section>

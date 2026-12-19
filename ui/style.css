@@ -4098,3 +4098,15 @@ select:focus-visible {
     grid-template-columns: 86px minmax(0, 1fr) auto;
   }
 }
+
+/* Export progress with real server-side progress values */
+.export-progress-row.is-running.has-progress .export-progress-bar > span {
+  animation: none;
+  transition: width 0.2s linear;
+}
+
+/* Inspect/Edit export override panel */
+.insp-edit-panel[data-edit-panel="export-overrides"] {
+  border-style: solid;
+  border-color: rgba(126, 227, 251, 0.35);
+}

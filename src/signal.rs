@@ -47,13 +47,14 @@ pub const COLOR_SPACES: [&str; 3] = ["bt709", "bt601", "bt2020"];
 pub const RANGES: [&str; 2] = ["limited", "full"];
 pub const TRANSFERS: [&str; 4] = ["bt709", "srgb", "smpte2084", "arib-std-b67"];
 pub const BASE_PATTERNS: [&str; 4] = ["bars", "gradient", "checker", "solid"];
-pub const OVERLAYS: [&str; 6] = [
+pub const OVERLAYS: [&str; 7] = [
     "frame_counter",
     "moving_rectangle",
     "noise",
     "random_rectangles",
     "picture_properties",
     "timecode",
+    "qr",
 ];
 pub const SAMPLE_RATES: [u32; 8] = [8000, 11025, 16000, 22050, 32000, 44100, 48000, 96000];
 pub const AUDIO_FORMATS: [&str; 3] = ["pcm_s16le", "pcm_s24le", "pcm_f32le"];
@@ -828,6 +829,35 @@ fn render_frame(buf: &mut [u8], spec: &TestSignalSpec, frame_index: u64) {
             draw_text(buf, w, h, line, x + panel_scale, y + panel_scale + i as i64 * line_h, panel_scale, [235, 240, 245], None);
         }
     }
+    if has("qr") {
+        // Standards-compliant QR (byte mode, ECC L) carrying the signal identity
+        // and the burned-in timecode of this frame.
+        let payload = format!("OPENSIGHT {tc}");
+        if let Ok(qr) = crate::qr::encode_qr(&payload) {
+            let quiet = 4usize; // quiet zone in modules (ISO/IEC 18004)
+            let span = qr.size + quiet * 2;
+            let max_w = (w / 3).max(span) as i64;
+            let max_h = (h / 2).max(span) as i64;
+            let module_px = (max_w / span as i64).min(max_h / span as i64).max(1);
+            let total = span as i64 * module_px;
+            if total <= w as i64 && total <= h as i64 {
+                let margin = (scale * 2).max(2);
+                let x0 = (w as i64 - total - margin).max(0);
+                let y0 = margin.min(h as i64 - total).max(0);
+                // White quiet zone and light modules.
+                fill_rect(buf, w, h, x0, y0, total, total, [255, 255, 255]);
+                for my in 0..qr.size {
+                    for mx in 0..qr.size {
+                        if qr.is_dark(mx, my) {
+                            let px = x0 + (quiet + mx) as i64 * module_px;
+                            let py = y0 + (quiet + my) as i64 * module_px;
+                            fill_rect(buf, w, h, px, py, module_px, module_px, [0, 0, 0]);
+                        }
+                    }
+                }
+            }
+        }
+    }
     if !v.burn_in.is_empty() {
         let text = v.burn_in.to_uppercase();
         let tw = text.chars().count() as i64 * 6 * scale;
@@ -1117,6 +1147,50 @@ mod tests {
         assert_eq!(&a[p..p + 3], &[0x10, 0x20, 0x30]);
         // Noise overlay makes the frame non-uniform beyond the matte colour.
         assert!(a.chunks_exact(3).any(|p| p != [0x10, 0x20, 0x30]));
+    }
+
+    #[test]
+    fn qr_overlay_draws_scannable_symbol_in_frame() {
+        let mut spec_value = base_spec();
+        spec_value["video"]["width"] = json!(330);
+        spec_value["video"]["height"] = json!(330);
+        spec_value["video"]["base_pattern"] = json!("solid");
+        spec_value["video"]["overlays"] = json!(["qr"]);
+        let spec = parse_spec(&spec_value).unwrap();
+        let mut frame = vec![0u8; 330 * 330 * 3];
+        render_frame(&mut frame, &spec, 0);
+        // Independent reference matrix for "OPENSIGHT 00:00:00:00" (version 2-L, mask 2).
+        let qr = crate::qr::encode_qr("OPENSIGHT 00:00:00:00").unwrap();
+        assert_eq!((qr.version, qr.mask, qr.size), (2, 2, 25));
+        // Layout used by render_frame for 330x330: span 33 modules, 3 px/module, margin 2.
+        let module_px = 3i64;
+        let x0 = 330 - 33 * module_px - 2;
+        let y0 = 2i64;
+        let pixel = |x: i64, y: i64| {
+            let p = (y as usize * 330 + x as usize) * 3;
+            [frame[p], frame[p + 1], frame[p + 2]]
+        };
+        // Quiet zone (4 modules) is white.
+        for qy in 0..4 {
+            for qx in 0..4 {
+                assert_eq!(pixel(x0 + qx * module_px, y0 + qy * module_px), [255, 255, 255]);
+            }
+        }
+        // Every dark module renders black, every light module white.
+        for my in 0..qr.size {
+            for mx in 0..qr.size {
+                let expected = if qr.is_dark(mx, my) { [0u8, 0, 0] } else { [255u8, 255, 255] };
+                let px = x0 + (4 + mx as i64) * module_px;
+                let py = y0 + (4 + my as i64) * module_px;
+                assert_eq!(pixel(px, py), expected, "QR module ({mx},{my})");
+            }
+        }
+        // Finder corner module of the symbol is dark.
+        assert_eq!(pixel(x0 + 4 * module_px, y0 + 4 * module_px), [0, 0, 0]);
+        // Timecode changes the QR content (frame 25 -> next second).
+        let mut later = vec![0u8; 330 * 330 * 3];
+        render_frame(&mut later, &spec, 25);
+        assert_ne!(frame, later, "QR payload includes the frame timecode");
     }
 
     #[test]

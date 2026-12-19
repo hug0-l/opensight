@@ -56,7 +56,7 @@
   const SIGNAL_RANGE = ['limited', 'full'];
   const SIGNAL_TRANSFER = ['bt709', 'srgb', 'smpte2084', 'arib-std-b67'];
   const SIGNAL_PATTERNS = ['bars', 'gradient', 'checker', 'solid'];
-  const SIGNAL_OVERLAYS = ['frame_counter', 'moving_rectangle', 'noise', 'random_rectangles', 'picture_properties', 'timecode'];
+  const SIGNAL_OVERLAYS = ['frame_counter', 'moving_rectangle', 'noise', 'random_rectangles', 'picture_properties', 'timecode', 'qr'];
   const SIGNAL_RATES = [8000, 11025, 16000, 22050, 32000, 44100, 48000, 96000];
   const SIGNAL_AUDIO_FORMATS = ['pcm_s16le', 'pcm_s24le', 'pcm_f32le'];
   const SIGNAL_AUDIO_CONTENTS = ['tone', 'sweep', 'silence', 'noise'];
@@ -433,6 +433,7 @@
       chapters: [],
       flags: [],
       metadata: [],
+      export_overrides: {},
     };
   }
 
@@ -446,7 +447,13 @@
     if (!Array.isArray(e.chapters)) e.chapters = [];
     if (!Array.isArray(e.flags)) e.flags = [];
     if (!Array.isArray(e.metadata)) e.metadata = [];
+    if (!e.export_overrides || typeof e.export_overrides !== 'object') e.export_overrides = {};
     return e;
+  }
+
+  function currentOverrides() {
+    const ov = currentEdits().export_overrides;
+    return ov && typeof ov === 'object' ? ov : {};
   }
 
   function audioEdit(index) {
@@ -1072,6 +1079,7 @@
     renderOverlays();
     syncExportForm(true);
     updateTransportState();
+    if (view.doc && view.media && view.media.kind === 'frame') renderStage();
     setStatus(`Preferences saved — loop ${view.prefs.loop ? 'on' : 'off'}, speed ${view.prefs.speed}×, preset ${view.prefs.exportPreset}, watch ${view.prefs.watchGrowing ? 'on' : 'off'}`, 'ok');
   }
 
@@ -1478,13 +1486,28 @@
     const durationText = isFiniteNumber(est) ? formatDuration(est) : null;
     const avgBitrate = derivedAvgBitrate(doc);
     const bitrateText = avgBitrate ? `${formatBitrate(avgBitrate)} (avg)` : null;
+    const ov = editState.export_overrides && typeof editState.export_overrides === 'object' ? editState.export_overrides : {};
+    const overrideCodecText = typeof ov.codec === 'string' && ov.codec
+      ? `${codecText || 'probe'} → export ${ov.codec} (session override)` : codecText;
+    const overrideBitrateText = typeof ov.bitrate === 'string' && ov.bitrate
+      ? `${bitrateText ? `${bitrateText} → ` : ''}export ${ov.bitrate} (session override)` : bitrateText;
+    const probeBitDepth = probeVt && isFiniteNumber(probeVt.bitDepth) ? `${probeVt.bitDepth}-bit` : null;
+    const bitDepthText = isFiniteNumber(ov.bit_depth) ? `${ov.bit_depth}-bit (session override)` : probeBitDepth;
+    const probeChroma = probeVt && typeof probeVt.chromaSubsampling === 'string' && probeVt.chromaSubsampling ? probeVt.chromaSubsampling : null;
+    const chromaText = typeof ov.chroma_subsampling === 'string' && ov.chroma_subsampling ? `${ov.chroma_subsampling} (session override)` : probeChroma;
+    const probeAlpha = probeVt && probeVt.alphaCapable === true ? 'Available (probe)' : null;
+    const alphaText = typeof ov.alpha_channel === 'boolean'
+      ? (ov.alpha_channel ? 'Enabled (session override)' : 'Disabled (session override)') : probeAlpha;
+    const durationTextFinal = isFiniteNumber(ov.duration_ms) ? `${formatDuration(ov.duration_ms)} (session override)` : durationText;
+    const rateTextFinal = isFiniteNumber(ov.frame_rate)
+      ? `${ov.frame_rate} fps (session override)` : (exactFps ? rateText : null);
 
     const video = inspSection('Video', { actions: [] });
     video.body.append(
-      inspRow('Format', codecText, { editable: true }),
-      inspRow('Bit Rate', bitrateText, { editable: true, badge: 'bit-rate' }),
-      inspRow('Bit Depth', null, { editable: true, badge: 'bit-depth' }),
-      inspRow('Chroma Subsampling', null, { editable: true, badge: 'chroma-subsampling' }),
+      inspRow('Format', overrideCodecText, { live: true }),
+      inspRow('Bit Rate', overrideBitrateText, { live: true, badge: 'bit-rate' }),
+      inspRow('Bit Depth', bitDepthText, { live: true, badge: 'bit-depth' }),
+      inspRow('Chroma Subsampling', chromaText, { live: true, badge: 'chroma-subsampling' }),
       inspRow('Color Space', colorSpaceText, { live: true, badge: 'color-space' }),
       inspRow('Color Primaries', primariesText, { live: true, badge: 'color-primaries', sub: true }),
       inspRow('Matrix Coefficients', matrixText, { live: true, badge: 'matrix-coefficients', sub: true }),
@@ -1499,10 +1522,10 @@
       );
     }
     video.body.append(
-      inspRow('Alpha Channel', null, { editable: true, badge: 'alpha-channel' }),
+      inspRow('Alpha Channel', alphaText, { live: true, badge: 'alpha-channel' }),
       inspRow('Language', videoLangText, { live: true, badge: 'language' }),
-      inspRow('Duration', durationText, { editable: true, badge: 'duration' }),
-      inspRow('Rate', exactFps ? rateText : null, { editable: true, badge: 'frame-rate-field-order' }),
+      inspRow('Duration', durationTextFinal, { live: true, badge: 'duration' }),
+      inspRow('Rate', rateTextFinal, { live: true, badge: 'frame-rate-field-order' }),
       inspRow('Encoded Size', encodedSize),
       inspRow('Crop (L, T, R, B)', cropText, { live: true }),
       inspRow('Clean Aperture', cleanApertureText, { live: true, badge: 'clean-aperture' }),
@@ -1611,6 +1634,52 @@
     const label = button.title || 'Inspector edit';
     if (kind === 'reset') {
       await documentEdit({ field: 'reset' }, 'Session document edits reset');
+      return;
+    }
+    if (kind === 'export_overrides_clear') {
+      await documentEdit({ field: 'export_overrides', value: null }, 'Session export overrides cleared');
+      return;
+    }
+    if (kind === 'export_overrides') {
+      const value = {};
+      for (const key of ['codec', 'bit_depth', 'chroma_subsampling', 'alpha_channel', 'container']) {
+        const input = panel.querySelector(`[data-doc-field="${key}"]`);
+        const raw = input ? String(input.value).trim() : '';
+        if (raw === '') value[key] = null;
+        else if (key === 'bit_depth') value[key] = Number(raw);
+        else if (key === 'alpha_channel') value[key] = raw === 'true';
+        else value[key] = raw;
+      }
+      const bitrateInput = panel.querySelector('[data-doc-field="bitrate"]');
+      const bitrateRaw = bitrateInput ? String(bitrateInput.value).trim() : '';
+      if (bitrateRaw && !/^\d+(\.\d+)?[kKmMgG]?$/.test(bitrateRaw)) {
+        setStatus('Bitrate override must look like 800000, 5000k or 8M.', 'error');
+        return;
+      }
+      value.bitrate = bitrateRaw || null;
+      const fpsInput = panel.querySelector('[data-doc-field="frame_rate"]');
+      const fpsRaw = fpsInput ? String(fpsInput.value).trim() : '';
+      if (fpsRaw === '') value.frame_rate = null;
+      else {
+        const fps = Number(fpsRaw);
+        if (!Number.isFinite(fps) || fps <= 0 || fps > 240) {
+          setStatus('Frame rate override must be a number between 0 and 240.', 'error');
+          return;
+        }
+        value.frame_rate = fps;
+      }
+      const durInput = panel.querySelector('[data-doc-field="duration_s"]');
+      const durRaw = durInput ? String(durInput.value).trim() : '';
+      if (durRaw === '') value.duration_ms = null;
+      else {
+        const secs = Number(durRaw);
+        if (!Number.isFinite(secs) || secs <= 0 || secs > 86400) {
+          setStatus('Duration override must be positive seconds (max 86400).', 'error');
+          return;
+        }
+        value.duration_ms = Math.round(secs * 1000);
+      }
+      await documentEdit({ field: 'export_overrides', value }, 'Session export overrides applied');
       return;
     }
     if (kind === 'clean_aperture') {
@@ -1826,6 +1895,42 @@
     langInput.maxLength = 32;
     langPanel.fields.append(langInput, applyButton('video_language', 'Apply Language', 'Apply video language via /api/document/edit'));
     section.body.append(langPanel.panel);
+
+    const ov = editState.export_overrides && typeof editState.export_overrides === 'object' ? editState.export_overrides : {};
+    const ovPanel = editPanel('export-overrides', 'Export Overrides (session — probe values stay read-only)');
+    const ovSelects = [
+      ['codec', 'Export video codec', [['', '(no override)'], ['h264', 'H.264 (libx264)'], ['hevc', 'HEVC (libx265)'], ['av1', 'AV1 (libsvtav1)'], ['vp9', 'VP9 (libvpx-vp9)'], ['copy', 'Copy']] , ov.codec || ''],
+      ['bit_depth', 'Export bit depth', [['', '(probe / no override)'], ['8', '8-bit'], ['10', '10-bit']], isFiniteNumber(ov.bit_depth) ? String(ov.bit_depth) : ''],
+      ['chroma_subsampling', 'Export chroma subsampling', [['', '(probe / no override)'], ['4:2:0', '4:2:0'], ['4:2:2', '4:2:2'], ['4:4:4', '4:4:4']], ov.chroma_subsampling || ''],
+      ['alpha_channel', 'Export alpha channel', [['', '(probe / no override)'], ['false', 'Disabled'], ['true', 'Enabled']], typeof ov.alpha_channel === 'boolean' ? String(ov.alpha_channel) : ''],
+      ['container', 'Export container override', [['', '(from output extension)'], ['mp4', 'MP4'], ['mov', 'MOV'], ['m4v', 'M4V'], ['mkv', 'Matroska MKV'], ['ts', 'MPEG-TS'], ['m2ts', 'M2TS'], ['webm', 'WebM']], ov.container || ''],
+    ];
+    for (const [key, label, options, value] of ovSelects) {
+      const select = selectField(label, options, value);
+      select.dataset.docField = key;
+      ovPanel.fields.append(select);
+    }
+    const bitrateInput = textField(ov.bitrate || '', 'Export video bitrate (e.g. 8M, 5000k)', 'e.g. 8M');
+    bitrateInput.dataset.docField = 'bitrate';
+    bitrateInput.maxLength = 16;
+    const bitDepthInputAlready = ovPanel.fields.querySelector('[data-doc-field="bit_depth"]');
+    if (bitDepthInputAlready) bitDepthInputAlready.dataset.docField = 'bit_depth';
+    const fpsInput = textField(isFiniteNumber(ov.frame_rate) ? String(ov.frame_rate) : '', 'Export frame rate override (fps, 1-240)', 'e.g. 30');
+    fpsInput.type = 'number';
+    fpsInput.min = '1';
+    fpsInput.max = '240';
+    fpsInput.step = '0.001';
+    fpsInput.dataset.docField = 'frame_rate';
+    const durInput = textField(isFiniteNumber(ov.duration_ms) ? String(ov.duration_ms / 1000) : '', 'Export duration override (seconds)', 'e.g. 10');
+    durInput.type = 'number';
+    durInput.min = '0.001';
+    durInput.max = '86400';
+    durInput.step = '0.001';
+    durInput.dataset.docField = 'duration_s';
+    ovPanel.fields.append(bitrateInput, fpsInput, durInput,
+      applyButton('export_overrides', 'Apply Export Overrides', 'Apply session export overrides via /api/document/edit'),
+      applyButton('export_overrides_clear', 'Clear Overrides', 'Clear all session export overrides'));
+    section.body.append(ovPanel.panel);
 
     const resetRow = el('div', 'insp-btn-row');
     resetRow.append(applyButton('reset', 'Reset Session Edits', 'Clear all session document edits (clean aperture, PAR, colour, audio, subtitle, trim, chapters, flags, metadata)'));
@@ -2460,9 +2565,23 @@
     return `/api/media?path=${encodeURIComponent(path)}`;
   }
 
+  function frameScaleSpec() {
+    const pct = DECODE_SCALES.includes(Number(view.prefs.decodeScale)) ? Number(view.prefs.decodeScale) : 100;
+    let num = pct;
+    let den = view.prefs.reducedScale ? 200 : 100;
+    const gcd = (a, b) => (b === 0 ? a : gcd(b, a % b));
+    const g = gcd(num, den) || 1;
+    num = Math.round(num / g);
+    den = Math.round(den / g);
+    if (num >= den) return null;
+    return { num, den, text: `${num}/${den}` };
+  }
+
   function frameUrl(path, t) {
     const secs = isFiniteNumber(t) && t > 0 ? t : 0;
-    return `/api/frame?path=${encodeURIComponent(path)}&t=${secs.toFixed(3)}`;
+    const base = `/api/frame?path=${encodeURIComponent(path)}&t=${secs.toFixed(3)}`;
+    const scale = frameScaleSpec();
+    return scale ? `${base}&scale=${scale.text}` : base;
   }
 
   function classifyStage(doc) {
@@ -3311,7 +3430,41 @@
     }[preset] || preset;
   }
 
+  function overrideMuxer(container) {
+    return {
+      mp4: 'mp4', m4v: 'mp4', mov: 'mov', mkv: 'matroska', ts: 'mpegts', m2ts: 'mpegts', webm: 'webm',
+    }[container] || null;
+  }
+
+  function overridePixelFormat(ov) {
+    if (!ov || typeof ov !== 'object') return null;
+    if (typeof ov.pixel_format === 'string' && ov.pixel_format) return ov.pixel_format;
+    if (!ov.chroma_subsampling && !isFiniteNumber(ov.bit_depth) && typeof ov.alpha_channel !== 'boolean') return null;
+    let base = 'yuv420p';
+    if (ov.chroma_subsampling === '4:2:2') base = 'yuv422p';
+    else if (ov.chroma_subsampling === '4:4:4') base = 'yuv444p';
+    if (ov.alpha_channel === true) return base.replace('yuv', 'yuva');
+    if (ov.bit_depth === 10) return `${base}10le`;
+    return base;
+  }
+
+  function stripCpuVideoEncodeArgs(args) {
+    const dropWithValue = new Set(['-c:v', '-vcodec', '-codec:v', '-preset', '-crf', '-b:v', '-maxrate', '-bufsize', '-tune', '-profile:v']);
+    const out = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const token = args[i];
+      if (dropWithValue.has(token)) {
+        i += 1;
+        continue;
+      }
+      out.push(token);
+    }
+    return out;
+  }
+
   function exportOutputExt(preset, sourcePath) {
+    const ov = currentOverrides();
+    if (typeof ov.container === 'string' && ov.container) return ov.container;
     if (preset === 'mp4-h264-aac') return 'mp4';
     if (preset === 'webm-vp9-opus') return 'webm';
     return extOf(sourcePath) || 'mkv';
@@ -3344,12 +3497,46 @@
       if (isFiniteNumber(start) && start > 0) args.push('-t', String(Math.max(0, end - start)));
       else args.push('-to', String(end));
     }
-    if (preset === 'mp4-h264-aac') {
+    const ov = currentOverrides();
+    const ovCodec = typeof ov.codec === 'string' && ov.codec ? ov.codec : null;
+    const hasExplicitStart = args.length > 0;
+    if (ovCodec) {
+      if (ovCodec === 'copy') {
+        args.push('-c:v', 'copy');
+      } else if (ovCodec === 'h264') {
+        args.push('-c:v', 'libx264', '-preset', 'medium');
+      } else if (ovCodec === 'hevc') {
+        args.push('-c:v', 'libx265', '-preset', 'medium');
+      } else if (ovCodec === 'av1') {
+        args.push('-c:v', 'libsvtav1', '-preset', '8');
+      } else if (ovCodec === 'vp9') {
+        args.push('-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '32');
+      }
+      if (preset === 'mp4-h264-aac') args.push('-c:a', 'aac', '-b:a', '192k');
+      else if (preset === 'webm-vp9-opus') args.push('-c:a', 'libopus', '-b:a', '128k');
+      else if (ovCodec === 'vp9' || ov.container === 'webm') args.push('-c:a', 'libopus', '-b:a', '128k');
+      else if (ovCodec !== 'copy') args.push('-c:a', 'aac', '-b:a', '128k');
+      else args.push('-c:a', 'aac', '-b:a', '128k');
+    } else if (preset === 'mp4-h264-aac') {
       args.push('-c:v', 'libx264', '-preset', 'medium', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart');
     } else if (preset === 'webm-vp9-opus') {
       args.push('-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '32', '-c:a', 'libopus', '-b:a', '128k');
     } else {
       args.push('-map', '0', '-c', 'copy');
+    }
+    const pix = overridePixelFormat(ov);
+    if (pix) args.push('-pix_fmt', pix);
+    if (typeof ov.bitrate === 'string' && ov.bitrate) args.push('-b:v', ov.bitrate);
+    if (isFiniteNumber(ov.frame_rate)) args.push('-r', String(ov.frame_rate));
+    const hasDurationArg = args.some((token) => token === '-t' || token === '-to');
+    if (isFiniteNumber(ov.duration_ms) && ov.duration_ms > 0 && !isFiniteNumber(end)) {
+      args.push('-t', String(ov.duration_ms / 1000));
+    } else if (hasExplicitStart && !hasDurationArg && isFiniteNumber(ov.duration_ms) && ov.duration_ms > 0 && isFiniteNumber(start) && start > 0) {
+      // A session duration override bounds the export when only a start is set.
+    }
+    if (typeof ov.container === 'string' && ov.container) {
+      const muxer = overrideMuxer(ov.container);
+      if (muxer) args.push('-f', muxer);
     }
     return args;
   }
@@ -3435,8 +3622,20 @@
       : '—';
     const vc = doc ? trackCount('video') : null;
     const vcodec = doc ? (codecList('video codecs')[0] || doc.videoCodec || null) : null;
+    const ov = currentOverrides();
+    const ovBits = [];
+    if (typeof ov.codec === 'string' && ov.codec) ovBits.push(`codec ${ov.codec}`);
+    if (typeof ov.bitrate === 'string' && ov.bitrate) ovBits.push(`bitrate ${ov.bitrate}`);
+    if (isFiniteNumber(ov.frame_rate)) ovBits.push(`${ov.frame_rate} fps`);
+    const ovPix = overridePixelFormat(ov);
+    if (ovPix) ovBits.push(ovPix);
+    if (isFiniteNumber(ov.bit_depth)) ovBits.push(`${ov.bit_depth}-bit`);
+    if (typeof ov.chroma_subsampling === 'string' && ov.chroma_subsampling) ovBits.push(`chroma ${ov.chroma_subsampling}`);
+    if (ov.alpha_channel === true) ovBits.push('alpha');
+    if (isFiniteNumber(ov.duration_ms)) ovBits.push(`duration ${formatDuration(ov.duration_ms)}`);
+    const ovSuffix = ovBits.length ? ` · session overrides: ${ovBits.join(', ')}` : '';
     const video = doc
-      ? (vc ? `${vc} track(s)${vcodec ? ` · ${vcodec}` : ''} → ${exportPresetCodecText(preset)}` : 'No Video')
+      ? `${vc ? `${vc} track(s)${vcodec ? ` · ${vcodec}` : ''} → ${exportPresetCodecText(preset)}` : 'No Video'}${ovSuffix}`
       : '—';
     const ac = doc ? trackCount('audio') : null;
     const acodec = doc ? (codecList('audio codecs')[0] || (doc.format === 'WAV' ? 'PCM' : null)) : null;
@@ -3529,21 +3728,35 @@
     }
     for (const job of jobs) {
       const row = el('div', `export-progress-row is-${job.status}`);
+      const hasProgress = job.status === 'running' && isFiniteNumber(job.progress);
+      if (hasProgress) row.classList.add('has-progress');
       const head = el('div', 'export-progress-head');
-      head.append(el('b', null, `Job #${job.id} · ${exportPresetLabel(job.preset)}`), el('span', null, exportJobStateLabel(job)));
+      const title = job.serverId !== null && job.serverId !== undefined
+        ? `Job #${job.id} · server #${job.serverId} · ${exportPresetLabel(job.preset)}`
+        : `Job #${job.id} · ${exportPresetLabel(job.preset)}`;
+      const stateLabel = job.status === 'running' && job.cancelRequested ? 'Cancelling…' : exportJobStateLabel(job);
+      head.append(el('b', null, title), el('span', null, stateLabel));
       const path = el('div', 'export-progress-path', job.output);
       const msg = el('div', 'export-progress-msg');
-      if (job.status === 'running') msg.textContent = `ffmpeg ${job.args.join(' ')}`;
-      else if (job.status === 'ok') msg.textContent = isFiniteNumber(job.size) ? `Saved ${formatBytes(job.size)} (${job.size} bytes)` : 'Saved (size unavailable)';
-      else msg.textContent = job.error || (job.status === 'cancelled' ? 'Cancelled' : 'Export failed');
+      if (job.status === 'running') {
+        const pct = hasProgress ? ` · ${Math.round(clamp01(job.progress) * 100)}%` : '';
+        msg.textContent = job.cancelRequested ? 'Cancelling — stopping ffmpeg and removing partial output…' : `ffmpeg ${job.args.join(' ')}${pct}`;
+      } else if (job.status === 'ok') {
+        msg.textContent = isFiniteNumber(job.size) ? `Saved ${formatBytes(job.size)} (${job.size} bytes)` : 'Saved (size unavailable)';
+      } else {
+        msg.textContent = job.error || (job.status === 'cancelled' ? 'Cancelled' : 'Export failed');
+      }
       const bar = el('div', 'export-progress-bar');
-      bar.append(el('span'));
+      const fill = el('span');
+      if (hasProgress) fill.style.width = `${Math.round(clamp01(job.progress) * 100)}%`;
+      bar.append(fill);
       const actions = el('div', 'export-progress-actions');
       if (job.status === 'running') {
-        const cancel = el('button', 'btn btn-ghost btn-xs', 'Cancel');
+        const cancel = el('button', 'btn btn-ghost btn-xs', job.cancelRequested ? 'Cancelling…' : 'Cancel');
         cancel.type = 'button';
         cancel.dataset.exportCancel = String(job.id);
-        cancel.title = `Cancel export job #${job.id} (aborts the request)`;
+        cancel.disabled = !!job.cancelRequested;
+        cancel.title = `Cancel export job #${job.id} — kills the server-side ffmpeg process and removes partial output`;
         actions.append(cancel);
       }
       if (job.status === 'ok' || job.status === 'error' || job.status === 'cancelled') {
@@ -3629,52 +3842,148 @@
     if (typeof appendConsoleSystem === 'function') appendConsoleSystem(`Transfer ▸ ${message}`);
   }
 
+  function buildAsyncExportRequest(pending) {
+    const request = { input: pending.input, output: pending.output, args: pending.args.slice() };
+    const ov = currentOverrides();
+    if (view.prefs.hwDecode) request.hw_decode = 'auto';
+    const hwInfo = view.hwaccel ? hwaccelSummary(view.hwaccel) : { available: false };
+    const overrideCodec = typeof ov.codec === 'string' && ['h264', 'hevc', 'av1'].includes(ov.codec) ? ov.codec : null;
+    const presetCodec = pending.preset === 'mp4-h264-aac' ? 'h264' : null;
+    const hasOverrideCodec = typeof ov.codec === 'string' && !!ov.codec;
+    const hwCodec = overrideCodec || (presetCodec && !hasOverrideCodec ? presetCodec : null);
+    if (view.prefs.hwRender && hwInfo.available && hwCodec) {
+      request.args = stripCpuVideoEncodeArgs(request.args);
+      request.hwaccel = 'auto';
+      request.codec = hwCodec;
+      request.prefer = 'auto';
+      request.hw_decode = view.prefs.hwDecode ? 'auto' : undefined;
+      if (typeof ov.bitrate === 'string' && ov.bitrate) request.bitrate = ov.bitrate;
+      if (!request.hw_decode) delete request.hw_decode;
+    }
+    if (!view.prefs.hwDecode) delete request.hw_decode;
+    return request;
+  }
+
+  function refreshExportBusy() {
+    view.exportBusy = view.exportJobs.some((job) => job.status === 'running');
+  }
+
+  function finishExportJob(job, serverJob, err) {
+    job.finishedAt = Date.now();
+    if (job.status === 'ok') {
+      if (serverJob && isFiniteNumber(serverJob.size)) job.size = serverJob.size;
+      job.progress = 1;
+      if (serverJob && typeof serverJob.encoder === 'string') job.encoder = serverJob.encoder;
+      if (serverJob && typeof serverJob.hardware === 'boolean') job.hardware = serverJob.hardware;
+      setConnection('online', 'API online');
+      const extra = job.encoder ? ` · encoder ${job.encoder}${job.hardware ? ' (hardware)' : ' (cpu)'}` : '';
+      setStatus(`Export #${job.id} complete → ${job.output}${job.size !== null ? ` (${formatBytes(job.size)})` : ''}${extra}`, 'ok');
+      logTransfer(`done #${job.id}${job.serverId ? ` server #${job.serverId}` : ''} ${job.output}${job.size !== null ? ` (${job.size} bytes)` : ''}${extra}`);
+    } else if (job.status === 'cancelled') {
+      job.progress = null;
+      setStatus(`Export #${job.id} cancelled — server ffmpeg process stopped and partial output removed.`, 'info');
+      logTransfer(`cancelled #${job.id}${job.serverId ? ` server #${job.serverId}` : ''} ${job.output}`);
+    } else {
+      job.status = 'error';
+      if (!job.error) job.error = err && err.message ? err.message : 'Export failed';
+      setStatus(`Export #${job.id} failed: ${job.error}`, 'error');
+      logTransfer(`error #${job.id} ${job.output}: ${job.error}`);
+      if (err && err.status === undefined) setConnection('offline', 'API offline');
+    }
+    refreshExportBusy();
+    updateExportControls();
+    renderExportJobs();
+  }
+
+  function scheduleExportPoll(job) {
+    window.setTimeout(() => pollExportJob(job), 250);
+  }
+
+  async function pollExportJob(job) {
+    if (job.status !== 'running' || job.serverId === null || job.serverId === undefined) return;
+    try {
+      const data = await fetchJson(`/api/export/status?id=${job.serverId}`);
+      const st = data.job || data;
+      if (job.status !== 'running') return;
+      if (isFiniteNumber(st.progress)) job.progress = st.progress;
+      if (typeof st.encoder === 'string') job.encoder = st.encoder;
+      if (typeof st.hardware === 'boolean') job.hardware = st.hardware;
+      if (st.hw_decode) job.hwDecode = st.hw_decode;
+      if (st.status && st.status !== 'running') {
+        job.status = st.status;
+        job.size = isFiniteNumber(st.size) ? st.size : null;
+        job.error = st.error || '';
+        finishExportJob(job, st);
+        return;
+      }
+      renderExportJobs();
+      setConnection('online', 'API online');
+    } catch (err) {
+      if (job.status !== 'running') return;
+      if (err.status === 404) {
+        job.error = 'Server lost track of this export job';
+        job.status = 'error';
+        finishExportJob(job, null, err);
+        return;
+      }
+      /* transient network error: keep polling */
+    }
+    if (job.status === 'running') scheduleExportPoll(job);
+  }
+
   async function performExport(pending) {
     const { input, output, preset, args } = pending;
+    if (view.prefs.hwRender && !view.hwaccelChecked) {
+      await loadHwaccelAvailability();
+    }
+    const request = buildAsyncExportRequest(pending);
     const id = ++view.exportSeq;
-    const controller = new AbortController();
     const job = {
-      id, preset, input, output, args,
-      status: 'running', size: null, error: '', cancelRequested: false,
-      startedAt: Date.now(), controller,
+      id, preset, input, output, args: request.args,
+      status: 'running', progress: null, size: null, error: '', cancelRequested: false,
+      startedAt: Date.now(), serverId: null, encoder: null, hardware: null, hwDecode: null,
     };
     view.exportJobs.unshift(job);
-    view.exportBusy = true;
+    refreshExportBusy();
     updateExportControls();
     renderExportJobs();
     openExportProgress();
     setStatus(`Export #${id} running — ${exportPresetLabel(preset)} → ${output}`, 'info');
     logTransfer(`start #${id} ${preset} ${input} → ${output}`);
     try {
-      const data = await fetchJson('/api/transcode', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ input, output, args }),
-        signal: controller.signal,
-      });
-      job.status = 'ok';
-      job.size = isFiniteNumber(data.size) ? data.size : null;
-      setConnection('online', 'API online');
-      setStatus(`Export #${id} complete → ${output}${job.size !== null ? ` (${formatBytes(job.size)})` : ''}`, 'ok');
-      logTransfer(`done #${id} ${output}${job.size !== null ? ` (${job.size} bytes)` : ''}`);
-    } catch (err) {
-      if (job.cancelRequested || (err && err.name === 'AbortError')) {
-        job.status = 'cancelled';
-        job.error = 'Cancelled by user';
-        setStatus(`Export #${id} cancelled — ${output}`, 'info');
-        logTransfer(`cancelled #${id} ${output}`);
-      } else {
-        job.status = 'error';
-        job.error = err.message;
-        setStatus(`Export #${id} failed: ${err.message}`, 'error');
-        logTransfer(`error #${id} ${output}: ${err.message}`);
-        if (err.status === undefined) setConnection('offline', 'API offline');
+      let data;
+      try {
+        data = await postJson('/api/export/start', request);
+      } catch (err) {
+        if (err.status === 404 || err.status === 405) {
+          // Compatibility fallback for servers without async job routes:
+          // the synchronous /api/transcode contract still works.
+          const syncData = await fetchJson('/api/transcode', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(request),
+          });
+          data = { kind: 'export job', id: null, status: 'ok', job: { id: null, status: 'ok', size: syncData.size } };
+        } else {
+          throw err;
+        }
       }
-    } finally {
-      job.controller = null;
-      view.exportBusy = false;
-      updateExportControls();
-      renderExportJobs();
+      const serverJob = data.job || data;
+      job.serverId = isFiniteNumber(serverJob.id) ? serverJob.id : (isFiniteNumber(data.id) ? data.id : null);
+      if (job.serverId === null) {
+        job.status = serverJob.status || 'ok';
+        job.size = isFiniteNumber(serverJob.size) ? serverJob.size : null;
+        job.error = serverJob.error || '';
+        finishExportJob(job, serverJob);
+        return;
+      }
+      if (typeof serverJob.encoder === 'string') job.encoder = serverJob.encoder;
+      setStatus(`Export #${id} started — server job #${job.serverId} (${exportPresetLabel(preset)}) → ${output}`, 'info');
+      scheduleExportPoll(job);
+    } catch (err) {
+      job.status = 'error';
+      job.error = err.message;
+      finishExportJob(job, null, err);
     }
   }
 
@@ -3692,19 +4001,33 @@
     performExport(pending);
   }
 
-  function cancelExportJob(id) {
+  async function cancelExportJob(id) {
     const job = view.exportJobs.find((item) => item.id === id);
-    if (!job || job.status !== 'running') return;
+    if (!job || job.status !== 'running' || job.cancelRequested) return;
     job.cancelRequested = true;
-    job.status = 'cancelled';
-    job.error = 'Cancelled by user';
-    const controller = job.controller;
-    job.controller = null;
-    if (controller) {
-      try { controller.abort(); } catch (_) { /* ignore */ }
+    if (job.serverId === null || job.serverId === undefined) {
+      job.status = 'cancelled';
+      job.error = 'Cancelled by user';
+      finishExportJob(job, null);
+      return;
     }
     renderExportJobs();
-    setStatus(`Export #${id} cancelled — request aborted. The server-side ffmpeg process may still finish.`, 'info');
+    setStatus(`Export #${id} cancel requested — stopping server job #${job.serverId} and removing partial output.`, 'info');
+    try {
+      const data = await postJson('/api/export/cancel', { id: job.serverId });
+      const st = data.job || data;
+      if (st && st.status && st.status !== 'running') {
+        job.status = st.status;
+        job.error = st.error || (st.status === 'cancelled' ? 'Cancelled by user' : '');
+        finishExportJob(job, st);
+        return;
+      }
+      scheduleExportPoll(job);
+    } catch (err) {
+      job.cancelRequested = false;
+      setStatus(`Cancel request failed: ${err.message}`, 'error');
+      renderExportJobs();
+    }
   }
 
   async function revealExportJob(id) {
@@ -3731,7 +4054,10 @@
       return;
     }
     view.exportJobs = [];
+    refreshExportBusy();
+    updateExportControls();
     renderExportJobs();
+    postJson('/api/export/clear', {}).catch(() => {});
     setStatus('Export job list cleared.', 'info');
   }
 

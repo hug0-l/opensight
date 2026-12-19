@@ -33,6 +33,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::engine::{Engine, VERSION};
+use crate::export_jobs::{ExportRegistry, ExportRequest};
 use crate::inspect::{analysis_report, hdr_report, inspect_json};
 
 /// Embedded GUI assets (root `ui/`).
@@ -153,6 +154,7 @@ pub fn default_edits() -> Value {
         "chapters": [],
         "flags": [],
         "metadata": [],
+        "export_overrides": {},
     })
 }
 
@@ -167,6 +169,7 @@ pub struct UiState {
     engine: Engine,
     loaded: Option<Loaded>,
     edits: Value,
+    export_jobs: ExportRegistry,
 }
 
 impl Default for UiState {
@@ -177,7 +180,12 @@ impl Default for UiState {
 
 impl UiState {
     pub fn new() -> Self {
-        Self { engine: Engine::new(), loaded: None, edits: default_edits() }
+        Self {
+            engine: Engine::new(),
+            loaded: None,
+            edits: default_edits(),
+            export_jobs: ExportRegistry::new(),
+        }
     }
 
     pub fn engine(&self) -> &Engine {
@@ -369,6 +377,54 @@ impl UiState {
                 "GET" => Response::json(200, crate::itunes::rules_catalog()),
                 _ => method_not_allowed("GET"),
             },
+            "/api/export/start" => match method.as_str() {
+                "POST" => self.api_export_start(&req.body),
+                _ => method_not_allowed("POST"),
+            },
+            "/api/export/jobs" => match method.as_str() {
+                "GET" => Response::json(200, json!({ "kind": "export jobs", "jobs": self.export_jobs.list_json() })),
+                _ => method_not_allowed("GET"),
+            },
+            "/api/export/status" => match method.as_str() {
+                "GET" => {
+                    let params = parse_query(query);
+                    let Some((_, raw)) = params.iter().find(|(k, _)| k == "id") else {
+                        return Response::error(400, "missing \"id\" query parameter");
+                    };
+                    let Ok(id) = raw.trim().parse::<u64>() else {
+                        return Response::error(400, "\"id\" must be a positive whole number");
+                    };
+                    match self.export_jobs.status_json(id) {
+                        Some(job) => Response::json(200, json!({ "kind": "export status", "job": job })),
+                        None => Response::error(404, format!("export job {id} not found")),
+                    }
+                }
+                _ => method_not_allowed("GET"),
+            },
+            "/api/export/cancel" => match method.as_str() {
+                "POST" => {
+                    let result = (|| -> Result<Value, ApiError> {
+                        let v = parse_json_object(&req.body)?;
+                        let id = v
+                            .get("id")
+                            .and_then(Value::as_u64)
+                            .ok_or_else(|| ApiError::bad_request("missing or non-numeric \"id\""))?;
+                        self.export_jobs
+                            .cancel(id)
+                            .map(|job| json!({ "kind": "export cancel", "id": id, "job": job }))
+                            .map_err(|(status, message)| ApiError::new(status, message))
+                    })();
+                    api_result(result)
+                }
+                _ => method_not_allowed("POST"),
+            },
+            "/api/export/clear" => match method.as_str() {
+                "POST" => {
+                    let removed = self.export_jobs.clear_finished();
+                    Response::json(200, json!({ "kind": "export clear", "removed": removed, "jobs": self.export_jobs.list_json() }))
+                }
+                _ => method_not_allowed("POST"),
+            },
             "/api/test-signal" => match method.as_str() {
                 "POST" => Self::api_test_signal(&req.body),
                 _ => method_not_allowed("POST"),
@@ -487,11 +543,19 @@ impl UiState {
                     v
                 }
             };
+            let scale = match params.iter().find(|(k, _)| k == "scale") {
+                None => None,
+                Some((_, raw)) => Some(parse_frame_scale(raw)?),
+            };
             if !std::path::Path::new(path).is_file() {
                 return Err(ApiError::new(404, format!("input file not found: {path}")));
             }
-            let png = crate::ffmpeg::extract_frame_png(path, t)
-                .map_err(|e| ApiError::new(422, e))?;
+            let png = if scale.is_some() {
+                crate::ffmpeg::extract_frame_png_scaled(path, t, scale)
+                    .map_err(|e| ApiError::new(422, e))?
+            } else {
+                crate::ffmpeg::extract_frame_png(path, t).map_err(|e| ApiError::new(422, e))?
+            };
             Ok(Response::new(200, CT_PNG, png).with_header("Content-Disposition", "inline"))
         })();
         match result {
@@ -562,89 +626,25 @@ impl UiState {
         api_result(result)
     }
 
-    /// `POST /api/transcode` `{"input","output","args"?:["..."]}` — remux/convert via the
-    /// optional FFmpeg bridge (external process; never linked).
+    /// `POST /api/transcode` `{"input","output","args"?:["..."], ...}` — remux/convert via
+    /// the optional FFmpeg bridge (external process; never linked). Accepts the
+    /// existing hardware-encode policy fields plus `hw_decode` (bool or
+    /// `auto|d3d11va|dxva2|vaapi|cuda|qsv|none`) and an optional `overrides`
+    /// object (`container`, `codec`, `bitrate`, `frame_rate`, `pixel_format`,
+    /// `bit_depth`, `chroma_subsampling`, `alpha_channel`, `duration_ms`).
     fn api_transcode(body: &[u8]) -> Response {
         let result = (|| -> Result<Value, ApiError> {
             let v = parse_json_object(body)?;
-            let input = v
-                .get("input")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ApiError::bad_request("missing or non-string \"input\""))?;
-            let output = v
-                .get("output")
-                .and_then(Value::as_str)
-                .ok_or_else(|| ApiError::bad_request("missing or non-string \"output\""))?;
-            if input.trim().is_empty() || output.trim().is_empty() {
-                return Err(ApiError::bad_request("\"input\" and \"output\" must be non-empty"));
-            }
-            let args: Vec<String> = match v.get("args") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(items)) => {
-                    let mut out = Vec::with_capacity(items.len());
-                    for (i, item) in items.iter().enumerate() {
-                        let s = item
-                            .as_str()
-                            .ok_or_else(|| ApiError::bad_request(format!("\"args[{i}]\" must be a string")))?;
-                        out.push(s.to_string());
-                    }
-                    out
-                }
-                _ => return Err(ApiError::bad_request("\"args\" must be an array of strings")),
-            };
-            if !std::path::Path::new(input).is_file() {
-                return Err(ApiError::new(404, format!("input file not found: {input}")));
-            }
-            // Optional hardware-acceleration / resource policy for the encode.
-            let encode_keys = [
-                "codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate",
-                "low_priority", "hwaccel", "encoder", "device", "gpu",
-            ];
-            let encode_requested = encode_keys
-                .iter()
-                .any(|k| v.get(*k).is_some_and(|x| !x.is_null()));
-            let mut encode_opts: Option<crate::hwaccel::EncodeOptions> = None;
-            let mut explicit_encoder: Option<String> = None;
-            if encode_requested {
-                let obj = v
-                    .as_object()
-                    .ok_or_else(|| ApiError::bad_request("request body must be a JSON object"))?;
-                let mut opts = crate::hwaccel::EncodeOptions::from_json(obj)
-                    .map_err(ApiError::bad_request)?;
-                if let Some(h) = v.get("hwaccel").filter(|h| !h.is_null()) {
-                    let h = h
-                        .as_str()
-                        .ok_or_else(|| ApiError::bad_request("\"hwaccel\" must be a string"))?
-                        .trim()
-                        .to_ascii_lowercase();
-                    match h.as_str() {
-                        "auto" => {}
-                        "force" | "force_gpu" => opts.force_gpu = true,
-                        "cpu" | "none" => opts.prefer = "cpu".into(),
-                        "nvidia" | "amd" | "intel" | "microsoft" | "vaapi" => opts.prefer = h,
-                        _ => {
-                            return Err(ApiError::bad_request(
-                                "\"hwaccel\" must be auto, force, cpu, nvidia, amd, intel, microsoft or vaapi",
-                            ))
-                        }
-                    }
-                }
-                if let Some(e) = v.get("encoder").filter(|e| !e.is_null()) {
-                    let e = e
-                        .as_str()
-                        .ok_or_else(|| ApiError::bad_request("\"encoder\" must be a string"))?;
-                    if !e.trim().is_empty() {
-                        explicit_encoder = Some(e.trim().to_string());
-                    }
-                }
-                if opts.codec.is_none() {
-                    opts.codec = Some("h264".into());
-                }
-                encode_opts = Some(opts);
+            let req = parse_transcode_request(&v)?;
+            let input = req.input.clone();
+            let output = req.output.clone();
+            let mut args = req.args.clone();
+            if let Some(ov) = &req.overrides {
+                apply_overrides_to_args(&mut args, ov, req.encode_opts.is_none());
             }
             if let Some(tm) = v.get("tone_map").filter(|tm| !tm.is_null()) {
                 let cfg = parse_tone_map_option(tm)?;
-                let report = crate::ffmpeg::transcode_tone_map_cpu(input, output, &cfg, &args)
+                let report = crate::ffmpeg::transcode_tone_map_cpu(&input, &output, &cfg, &args)
                     .map_err(|e| {
                         if e.starts_with("capacity:") {
                             ApiError::new(429, e)
@@ -679,13 +679,14 @@ impl UiState {
                     },
                 }));
             }
-            if let Some(opts) = encode_opts {
-                let report = crate::ffmpeg::transcode_hw(
-                    input,
-                    output,
+            if let Some(opts) = req.encode_opts.clone() {
+                let report = crate::ffmpeg::transcode_hw_ex(
+                    &input,
+                    &output,
                     &args,
                     &opts,
-                    explicit_encoder.as_deref(),
+                    req.explicit_encoder.as_deref(),
+                    req.hw_decode.as_deref(),
                 )
                 .map_err(|e| {
                     if e.starts_with("capacity:") {
@@ -707,10 +708,57 @@ impl UiState {
                 }
                 return Ok(resp);
             }
-            crate::ffmpeg::transcode(input, output, &args)
+            if req.hw_decode.is_some() {
+                let report = crate::ffmpeg::transcode_with_decode(&input, &output, &args, req.hw_decode.as_deref())
+                    .map_err(|e| ApiError::new(422, e))?;
+                return Ok(json!({
+                    "kind": "transcoded",
+                    "input": input,
+                    "output": output,
+                    "args": args,
+                    "size": report["size"],
+                    "hw_decode": report["hw_decode"],
+                }));
+            }
+            crate::ffmpeg::transcode(&input, &output, &args)
                 .map_err(|e| ApiError::new(422, e))?;
-            let size = std::fs::metadata(output).ok().map(|m| m.len());
+            let size = std::fs::metadata(&output).ok().map(|m| m.len());
             Ok(json!({"kind": "transcoded", "input": input, "output": output, "args": args, "size": size}))
+        })();
+        api_result(result)
+    }
+
+    /// `POST /api/export/start` — start an asynchronous export job (same request
+    /// fields as `/api/transcode`, excluding `tone_map`). Returns immediately with
+    /// the job id; poll `/api/export/status?id=N` or `/api/export/jobs`.
+    fn api_export_start(&self, body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            if v.get("tone_map").is_some_and(|tm| !tm.is_null()) {
+                return Err(ApiError::bad_request(
+                    "tone_map is not supported for async export jobs; use /api/transcode",
+                ));
+            }
+            let req = parse_transcode_request(&v)?;
+            let mut args = req.args.clone();
+            if let Some(ov) = &req.overrides {
+                apply_overrides_to_args(&mut args, ov, req.encode_opts.is_none());
+            }
+            let request = ExportRequest {
+                input: req.input.clone(),
+                output: req.output.clone(),
+                args,
+                encode_opts: req.encode_opts.clone(),
+                explicit_encoder: req.explicit_encoder.clone(),
+                hw_decode: req.hw_decode.clone(),
+            };
+            let job = self.export_jobs.start(request);
+            Ok(json!({
+                "kind": "export job",
+                "id": job["id"],
+                "status": job["status"],
+                "job": job,
+            }))
         })();
         api_result(result)
     }
@@ -1394,9 +1442,32 @@ impl UiState {
                         _ => return Err(ApiError::bad_request("metadata action must be add or remove")),
                     }
                 }
+                "export_overrides" => {
+                    let value = v.get("value");
+                    if value.map_or(false, Value::is_null) {
+                        edits["export_overrides"] = json!({});
+                    } else {
+                        let o = value
+                            .and_then(Value::as_object)
+                            .ok_or_else(|| ApiError::bad_request("export_overrides value must be an object or null"))?;
+                        if !edits["export_overrides"].is_object() {
+                            edits["export_overrides"] = json!({});
+                        }
+                        let store = edits["export_overrides"].as_object_mut().unwrap();
+                        for (key, raw) in o {
+                            let canonical = alias_override_key(key);
+                            let parsed = parse_override_field(canonical, raw).map_err(ApiError::bad_request)?;
+                            if parsed.is_null() {
+                                store.remove(canonical);
+                            } else {
+                                store.insert(canonical.to_string(), parsed);
+                            }
+                        }
+                    }
+                }
                 _ => {
                     return Err(ApiError::bad_request(format!(
-                        "unknown field {field:?}; use crop, resize, clean_aperture, pixel_aspect_ratio, color, video_language, audio, subtitle, trim, chapter, flag, metadata or reset"
+                        "unknown field {field:?}; use crop, resize, clean_aperture, pixel_aspect_ratio, color, video_language, audio, subtitle, trim, chapter, flag, metadata, export_overrides or reset"
                     )))
                 }
             }
@@ -1573,6 +1644,455 @@ fn slug_key(name: &str) -> String {
     }
     let trimmed = out.trim_matches('_').to_string();
     if trimmed.is_empty() { "metadata".to_string() } else { trimmed.chars().take(64).collect() }
+}
+
+/* ------------------------------------------------ transcode request helpers */
+
+#[derive(Debug, Clone, Default)]
+struct ExportOverrides {
+    container: Option<String>,
+    codec: Option<String>,
+    bitrate: Option<String>,
+    frame_rate: Option<f64>,
+    pixel_format: Option<String>,
+    bit_depth: Option<u32>,
+    chroma_subsampling: Option<String>,
+    alpha_channel: Option<bool>,
+    duration_ms: Option<u64>,
+}
+
+struct ParsedTranscode {
+    input: String,
+    output: String,
+    args: Vec<String>,
+    encode_opts: Option<crate::hwaccel::EncodeOptions>,
+    explicit_encoder: Option<String>,
+    hw_decode: Option<String>,
+    overrides: Option<ExportOverrides>,
+}
+
+const OVERRIDE_PIXEL_FORMATS: [&str; 15] = [
+    "yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "yuv422p10le", "yuv444p10le",
+    "yuva420p", "yuva422p", "yuva444p", "nv12", "p010le", "rgb24", "rgba", "bgr24", "gray",
+];
+
+fn alias_override_key(key: &str) -> &str {
+    match key.trim() {
+        "format" | "container_type" => "container",
+        "video_codec" => "codec",
+        "video_bitrate" => "bitrate",
+        "fps" | "framerate" | "video_frame_rate" => "frame_rate",
+        "pix_fmt" | "video_pixel_format" => "pixel_format",
+        "video_bit_depth" => "bit_depth",
+        "chroma" | "chroma_format" | "video_chroma_subsampling" => "chroma_subsampling",
+        "alpha" | "video_alpha_channel" => "alpha_channel",
+        "duration" | "video_duration_ms" => "duration_ms",
+        other => other,
+    }
+}
+
+fn valid_bitrate_text(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() || s.len() > 16 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut digits = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0 {
+        return false;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let mut frac = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            frac += 1;
+            i += 1;
+        }
+        if frac == 0 {
+            return false;
+        }
+    }
+    if i == bytes.len() - 1 {
+        // trailing unit suffix (k/K/m/M/g/G) is optional; nothing else allowed
+        if !matches!(bytes[i], b'k' | b'K' | b'm' | b'M' | b'g' | b'G') {
+            return false;
+        }
+        i += 1;
+    }
+    i == bytes.len()
+}
+
+/// Validate one canonical override field and return its normalised JSON value
+/// (`Value::Null` means "clear this override").
+fn parse_override_field(key: &str, value: &Value) -> Result<Value, String> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    match key {
+        "container" => {
+            let s = value.as_str().ok_or("container override must be a string")?.trim().to_ascii_lowercase();
+            if s.is_empty() {
+                return Ok(Value::Null);
+            }
+            if !["mp4", "mov", "m4v", "mkv", "ts", "m2ts", "webm"].contains(&s.as_str()) {
+                return Err("container override must be mp4, mov, m4v, mkv, ts, m2ts or webm".into());
+            }
+            Ok(json!(s))
+        }
+        "codec" => {
+            let s = value.as_str().ok_or("codec override must be a string")?.trim().to_ascii_lowercase();
+            if s.is_empty() {
+                return Ok(Value::Null);
+            }
+            if !["h264", "hevc", "av1", "vp9", "copy"].contains(&s.as_str()) {
+                return Err("codec override must be h264, hevc, av1, vp9 or copy".into());
+            }
+            Ok(json!(s))
+        }
+        "bitrate" => {
+            let s = value.as_str().ok_or("bitrate override must be a string")?.trim();
+            if s.is_empty() {
+                return Ok(Value::Null);
+            }
+            if !valid_bitrate_text(s) {
+                return Err("bitrate override must look like 800000, 5000k or 8M".into());
+            }
+            Ok(json!(s))
+        }
+        "frame_rate" => {
+            let n = match value {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) if s.trim().is_empty() => return Ok(Value::Null),
+                Value::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            };
+            let n = n.filter(|n| n.is_finite() && *n > 0.0 && *n <= 240.0)
+                .ok_or("frame_rate override must be a number between 0 and 240")?;
+            Ok(json!(n))
+        }
+        "pixel_format" => {
+            let s = value.as_str().ok_or("pixel_format override must be a string")?.trim().to_ascii_lowercase();
+            if s.is_empty() {
+                return Ok(Value::Null);
+            }
+            if !OVERRIDE_PIXEL_FORMATS.contains(&s.as_str()) {
+                return Err(format!("pixel_format override must be one of {}", OVERRIDE_PIXEL_FORMATS.join(", ")));
+            }
+            Ok(json!(s))
+        }
+        "bit_depth" => {
+            if value.as_str() == Some("") {
+                return Ok(Value::Null);
+            }
+            let n = edit_u64(Some(value)).filter(|n| *n == 8 || *n == 10)
+                .ok_or("bit_depth override must be 8 or 10")?;
+            Ok(json!(n))
+        }
+        "chroma_subsampling" => {
+            let s = value.as_str().ok_or("chroma_subsampling override must be a string")?.trim();
+            if s.is_empty() {
+                return Ok(Value::Null);
+            }
+            if !["4:2:0", "4:2:2", "4:4:4"].contains(&s) {
+                return Err("chroma_subsampling override must be 4:2:0, 4:2:2 or 4:4:4".into());
+            }
+            Ok(json!(s))
+        }
+        "alpha_channel" => {
+            if value.as_str() == Some("") {
+                return Ok(Value::Null);
+            }
+            match value.as_bool() {
+                Some(b) => Ok(json!(b)),
+                None => Err("alpha_channel override must be a boolean".into()),
+            }
+        }
+        "duration_ms" => {
+            if value.as_str() == Some("") {
+                return Ok(Value::Null);
+            }
+            let n = edit_u64(Some(value))
+                .filter(|n| *n >= 1 && *n <= 86_400_000)
+                .ok_or("duration_ms override must be milliseconds between 1 and 86400000")?;
+            Ok(json!(n))
+        }
+        other => Err(format!("unknown export override field '{other}'")),
+    }
+}
+
+fn parse_overrides_map(o: &serde_json::Map<String, Value>) -> Result<ExportOverrides, String> {
+    let mut ov = ExportOverrides::default();
+    for (key, raw) in o {
+        let canonical = alias_override_key(key);
+        let parsed = parse_override_field(canonical, raw)?;
+        if parsed.is_null() {
+            continue;
+        }
+        match canonical {
+            "container" => ov.container = parsed.as_str().map(str::to_string),
+            "codec" => ov.codec = parsed.as_str().map(str::to_string),
+            "bitrate" => ov.bitrate = parsed.as_str().map(str::to_string),
+            "frame_rate" => ov.frame_rate = parsed.as_f64(),
+            "pixel_format" => ov.pixel_format = parsed.as_str().map(str::to_string),
+            "bit_depth" => ov.bit_depth = parsed.as_u64().map(|n| n as u32),
+            "chroma_subsampling" => ov.chroma_subsampling = parsed.as_str().map(str::to_string),
+            "alpha_channel" => ov.alpha_channel = parsed.as_bool(),
+            "duration_ms" => ov.duration_ms = parsed.as_u64(),
+            _ => {}
+        }
+    }
+    Ok(ov)
+}
+
+fn override_muxer(container: &str) -> Option<&'static str> {
+    match container {
+        "mp4" | "m4v" => Some("mp4"),
+        "mov" => Some("mov"),
+        "mkv" => Some("matroska"),
+        "ts" | "m2ts" => Some("mpegts"),
+        "webm" => Some("webm"),
+        _ => None,
+    }
+}
+
+fn override_pixel_format(ov: &ExportOverrides) -> Option<String> {
+    if let Some(p) = &ov.pixel_format {
+        return Some(p.clone());
+    }
+    if ov.chroma_subsampling.is_none() && ov.bit_depth.is_none() && ov.alpha_channel.is_none() {
+        return None;
+    }
+    let base = match ov.chroma_subsampling.as_deref().unwrap_or("4:2:0") {
+        "4:2:2" => "yuv422p",
+        "4:4:4" => "yuv444p",
+        _ => "yuv420p",
+    };
+    if ov.alpha_channel == Some(true) {
+        Some(base.replace("yuv", "yuva"))
+    } else if ov.bit_depth == Some(10) {
+        Some(format!("{base}10le"))
+    } else {
+        Some(base.to_string())
+    }
+}
+
+fn format_fps_value(fps: f64) -> String {
+    if (fps - fps.round()).abs() < 1e-9 {
+        format!("{}", fps.round() as i64)
+    } else {
+        let mut s = format!("{fps:.6}");
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+        s
+    }
+}
+
+/// Append the canonical export override arguments to an FFmpeg argument list.
+/// `include_codec` is false when the hardware encode path already consumed the
+/// codec/bitrate override into `EncodeOptions`.
+fn apply_overrides_to_args(args: &mut Vec<String>, ov: &ExportOverrides, include_codec: bool) {
+    if include_codec {
+        if let Some(codec) = &ov.codec {
+            let enc = match codec.as_str() {
+                "h264" => "libx264",
+                "hevc" => "libx265",
+                "av1" => "libsvtav1",
+                "vp9" => "libvpx-vp9",
+                _ => "copy",
+            };
+            args.push("-c:v".into());
+            args.push(enc.into());
+        }
+    }
+    if let Some(pix) = override_pixel_format(ov) {
+        args.push("-pix_fmt".into());
+        args.push(pix);
+    }
+    if let Some(bitrate) = &ov.bitrate {
+        args.push("-b:v".into());
+        args.push(bitrate.clone());
+    }
+    if let Some(fps) = ov.frame_rate {
+        args.push("-r".into());
+        args.push(format_fps_value(fps));
+    }
+    if let Some(ms) = ov.duration_ms {
+        args.push("-t".into());
+        args.push(format!("{:.3}", ms as f64 / 1000.0));
+    }
+    if let Some(container) = &ov.container {
+        if let Some(muxer) = override_muxer(container) {
+            args.push("-f".into());
+            args.push(muxer.into());
+        }
+    }
+}
+
+fn parse_hw_decode(v: Option<&Value>) -> Result<Option<String>, ApiError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => Ok(Some("auto".into())),
+        Some(Value::String(s)) => {
+            let t = s.trim().to_ascii_lowercase();
+            if t.is_empty() || matches!(t.as_str(), "none" | "off" | "false" | "cpu") {
+                Ok(None)
+            } else if ["auto", "d3d11va", "dxva2", "vaapi", "cuda", "qsv"].contains(&t.as_str()) {
+                Ok(Some(t))
+            } else {
+                Err(ApiError::bad_request(
+                    "hw_decode must be a boolean or one of auto, d3d11va, dxva2, vaapi, cuda, qsv, none",
+                ))
+            }
+        }
+        Some(_) => Err(ApiError::bad_request("hw_decode must be a boolean or string")),
+    }
+}
+
+fn parse_transcode_request(v: &Value) -> Result<ParsedTranscode, ApiError> {
+    let obj = v.as_object().ok_or_else(|| ApiError::bad_request("request body must be a JSON object"))?;
+    let input = v
+        .get("input")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("missing or non-string \"input\""))?;
+    let output = v
+        .get("output")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::bad_request("missing or non-string \"output\""))?;
+    if input.trim().is_empty() || output.trim().is_empty() {
+        return Err(ApiError::bad_request("\"input\" and \"output\" must be non-empty"));
+    }
+    let args: Vec<String> = match v.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (i, item) in items.iter().enumerate() {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| ApiError::bad_request(format!("\"args[{i}]\" must be a string")))?;
+                out.push(s.to_string());
+            }
+            out
+        }
+        _ => return Err(ApiError::bad_request("\"args\" must be an array of strings")),
+    };
+    if !std::path::Path::new(input).is_file() {
+        return Err(ApiError::new(404, format!("input file not found: {input}")));
+    }
+    let hw_decode = parse_hw_decode(v.get("hw_decode"))?;
+    let overrides = match v.get("overrides") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(o)) => Some(parse_overrides_map(o).map_err(ApiError::bad_request)?),
+        Some(_) => return Err(ApiError::bad_request("\"overrides\" must be an object")),
+    };
+    let encode_keys = [
+        "codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate",
+        "low_priority", "hwaccel", "encoder", "device", "gpu",
+    ];
+    let encode_requested = encode_keys
+        .iter()
+        .any(|k| v.get(*k).is_some_and(|x| !x.is_null()));
+    let mut encode_opts: Option<crate::hwaccel::EncodeOptions> = None;
+    let mut explicit_encoder: Option<String> = None;
+    if encode_requested {
+        let mut opts = crate::hwaccel::EncodeOptions::from_json(obj)
+            .map_err(ApiError::bad_request)?;
+        if let Some(h) = v.get("hwaccel").filter(|h| !h.is_null()) {
+            let h = h
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("\"hwaccel\" must be a string"))?
+                .trim()
+                .to_ascii_lowercase();
+            match h.as_str() {
+                "auto" => {}
+                "force" | "force_gpu" => opts.force_gpu = true,
+                "cpu" | "none" => opts.prefer = "cpu".into(),
+                "nvidia" | "amd" | "intel" | "microsoft" | "vaapi" => opts.prefer = h,
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "\"hwaccel\" must be auto, force, cpu, nvidia, amd, intel, microsoft or vaapi",
+                    ))
+                }
+            }
+        }
+        if let Some(e) = v.get("encoder").filter(|e| !e.is_null()) {
+            let e = e
+                .as_str()
+                .ok_or_else(|| ApiError::bad_request("\"encoder\" must be a string"))?;
+            if !e.trim().is_empty() {
+                explicit_encoder = Some(e.trim().to_string());
+            }
+        }
+        if opts.codec.is_none() {
+            opts.codec = Some("h264".into());
+        }
+        if let Some(ov) = &overrides {
+            if let Some(codec) = &ov.codec {
+                if ["h264", "hevc", "av1"].contains(&codec.as_str()) {
+                    opts.codec = Some(codec.clone());
+                }
+            }
+            if let Some(bitrate) = &ov.bitrate {
+                opts.bitrate = Some(bitrate.clone());
+            }
+        }
+        encode_opts = Some(opts);
+    }
+    Ok(ParsedTranscode {
+        input: input.to_string(),
+        output: output.to_string(),
+        args,
+        encode_opts,
+        explicit_encoder,
+        hw_decode,
+        overrides,
+    })
+}
+
+/// Parse `/api/frame?scale=...`: `1/N`, a decimal factor in `(0, 1]`, a
+/// percentage like `50%`, or a plain number interpreted as a percentage when
+/// greater than 1.
+fn parse_frame_scale(raw: &str) -> Result<f64, ApiError> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(ApiError::bad_request("scale must not be empty"));
+    }
+    let parsed: Option<f64> = if let Some((a, b)) = s.split_once('/') {
+        let (a, b) = (a.trim().parse::<f64>().ok(), b.trim().parse::<f64>().ok());
+        match (a, b) {
+            (Some(a), Some(b)) if a.is_finite() && b.is_finite() && a > 0.0 && b > 0.0 && a <= b => Some(a / b),
+            _ => None,
+        }
+    } else if let Some(p) = s.strip_suffix('%') {
+        p.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0 && *n <= 100.0).map(|n| n / 100.0)
+    } else {
+        s.parse::<f64>().ok().and_then(|n| {
+            if !n.is_finite() || n <= 0.0 {
+                None
+            } else if n <= 1.0 {
+                Some(n)
+            } else if n <= 100.0 {
+                Some(n / 100.0)
+            } else {
+                None
+            }
+        })
+    };
+    match parsed {
+        Some(f) if f.is_finite() && f > 0.0 && f <= 1.0 => Ok(f),
+        _ => Err(ApiError::bad_request(
+            "scale must be a fraction like 1/4, a factor in (0, 1], or a percentage like 50%",
+        )),
+    }
 }
 
 fn method_not_allowed(allow: &str) -> Response {
