@@ -1,6 +1,7 @@
 //! OpenSight engine crate: clean-room reimplementation of the reference-class media engine.
 pub mod analysis;
 pub mod avi;
+pub mod dproperty;
 pub mod ebml;
 pub mod engine;
 pub mod ffmpeg;
