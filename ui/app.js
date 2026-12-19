@@ -478,6 +478,60 @@
     return Array.isArray(value) ? value.map((item) => String(item)) : [];
   }
 
+  // Colour info for one video track from `videoColour`; null when no colr box was probed.
+  function videoColourInfo(doc, index) {
+    const list = doc && Array.isArray(doc.videoColour) ? doc.videoColour : [];
+    const item = list[index || 0];
+    if (!item || typeof item !== 'object') return null;
+    const hasAny = !!(item.colourType
+      || isFiniteNumber(item.primaries) || isFiniteNumber(item.transfer) || isFiniteNumber(item.matrix)
+      || typeof item.fullRange === 'boolean');
+    return hasAny ? item : null;
+  }
+
+  function colourValueText(code, name) {
+    if (!isFiniteNumber(code) && !name) return null;
+    const label = name ? String(name) : (isFiniteNumber(code) ? `Code ${code}` : null);
+    if (!label) return null;
+    return isFiniteNumber(code) ? `${label} (${code})` : label;
+  }
+
+  // Per-track audio info from `audioTracks` (MP4 sample entry / AVI strf); null for WAV.
+  function audioTrackInfo(doc, index) {
+    const list = doc && Array.isArray(doc.audioTracks) ? doc.audioTracks : [];
+    const item = list[index];
+    return item && typeof item === 'object' ? item : null;
+  }
+
+  function audioTrackNumber(track, key, docKey, doc) {
+    if (track) return isFiniteNumber(track[key]) ? track[key] : null;
+    const value = doc ? doc[docKey] : null;
+    return isFiniteNumber(value) ? value : null;
+  }
+
+  function formatTagLabel(tag) {
+    if (!isFiniteNumber(tag)) return null;
+    if (tag === 1) return 'PCM (format tag 1)';
+    if (tag === 3) return 'IEEE float (format tag 3)';
+    if (tag === 0xFFFE) return 'Extensible (format tag 0xFFFE)';
+    return `Format tag ${tag}`;
+  }
+
+  function channelsLabel(channels) {
+    if (!isFiniteNumber(channels) || channels <= 0) return null;
+    if (channels === 1) return '1 (Mono)';
+    if (channels === 2) return '2 (Stereo)';
+    return String(channels);
+  }
+
+  function audioTrackFormat(doc, track) {
+    if (track) {
+      if (typeof track.codec === 'string' && track.codec) return track.codec;
+      if (isFiniteNumber(track.formatTag)) return formatTagLabel(track.formatTag);
+    }
+    return audioFormatText(doc);
+  }
+
   function engineDocument() {
     return view.engine && view.engine.document ? view.engine.document : null;
   }
@@ -918,8 +972,11 @@
       .filter(([key]) => !fileOnly.has(key))
       .map(([key, value]) => {
         let display;
-        if (Array.isArray(value)) display = value.length ? value.map((item) => String(item)).join(', ') : '—';
-        else if (value === null || value === undefined) display = '—';
+        if (Array.isArray(value)) {
+          display = value.length
+            ? value.map((item) => (item && typeof item === 'object' ? JSON.stringify(item) : String(item))).join(', ')
+            : '—';
+        } else if (value === null || value === undefined) display = '—';
         else if (typeof value === 'object') display = JSON.stringify(value);
         else display = String(value);
         return [prettyKey(key), display];
@@ -944,7 +1001,36 @@
       return;
     }
     const codecs = codecList('video codecs');
-    const codecText = codecs.length ? codecs.join(', ') : null;
+    const aviCodec = typeof doc.videoCodec === 'string' && doc.videoCodec ? doc.videoCodec : null;
+    const codecText = codecs.length ? codecs.join(', ') : aviCodec;
+    const colour = videoColourInfo(doc, 0);
+    const colourType = colour && typeof colour.colourType === 'string' && colour.colourType ? colour.colourType : null;
+    const colorSpaceText = colour
+      ? (isFiniteNumber(colour.matrix) ? (colour.matrix === 0 ? 'RGB' : 'YCbCr (YUV)') : colourType)
+      : null;
+    const primariesText = colour ? colourValueText(colour.primaries, colour.primariesName) : null;
+    const matrixText = colour ? colourValueText(colour.matrix, colour.matrixName) : null;
+    const transferText = colour ? colourValueText(colour.transfer, colour.transferName) : null;
+    const rangeText = colour && typeof colour.fullRange === 'boolean' ? (colour.fullRange ? 'Full' : 'Limited') : null;
+    let dynamicRangeText = null;
+    let hdrBadgeText = null;
+    if (colour && colourType) {
+      if (colour.hdr === true) {
+        hdrBadgeText = 'HDR';
+        if (colour.transfer === 16) dynamicRangeText = 'HDR · PQ (SMPTE ST 2084)';
+        else if (colour.transfer === 18) dynamicRangeText = 'HDR · HLG (ARIB STD-B67)';
+        else dynamicRangeText = 'HDR';
+      } else if (isFiniteNumber(colour.transfer)) {
+        dynamicRangeText = 'SDR';
+      }
+    }
+    let dynamicRangeNode = null;
+    if (dynamicRangeText) {
+      const frag = document.createDocumentFragment();
+      if (hdrBadgeText) frag.append(el('span', 'hdr-badge', hdrBadgeText));
+      frag.append(valueNode(dynamicRangeText, { label: 'Dynamic Range', editable: true }));
+      dynamicRangeNode = frag;
+    }
     const est = estDurationMs();
     const meta = view.mediaMeta || {};
     const ev = engineVideo();
@@ -973,12 +1059,12 @@
       inspRow('Bit Rate', bitrateText, { editable: true, badge: 'bit-rate' }),
       inspRow('Bit Depth', null, { editable: true, badge: 'bit-depth' }),
       inspRow('Chroma Subsampling', null, { editable: true, badge: 'chroma-subsampling' }),
-      inspRow('Color Space', null, { editable: true, badge: 'color-space' }),
-      inspRow('Color Primaries', null, { editable: true, badge: 'color-primaries', sub: true }),
-      inspRow('Matrix Coefficients', null, { editable: true, badge: 'matrix-coefficients', sub: true }),
-      inspRow('Transfer Characteristics', null, { editable: true, badge: 'transfer-characteristics', sub: true }),
-      inspRow('Range', null, { editable: true, badge: 'range' }),
-      inspRow('Dynamic Range', null, { editable: true }),
+      inspRow('Color Space', colorSpaceText, { editable: true, badge: 'color-space' }),
+      inspRow('Color Primaries', primariesText, { editable: true, badge: 'color-primaries', sub: true }),
+      inspRow('Matrix Coefficients', matrixText, { editable: true, badge: 'matrix-coefficients', sub: true }),
+      inspRow('Transfer Characteristics', transferText, { editable: true, badge: 'transfer-characteristics', sub: true }),
+      inspRow('Range', rangeText, { editable: true, badge: 'range' }),
+      inspRow('Dynamic Range', dynamicRangeText, { editable: true, node: dynamicRangeNode }),
     );
     if (view.inspectorMode === 'edit') {
       video.body.append(
@@ -1002,6 +1088,15 @@
     const propRows = [];
     if (isFiniteNumber(doc['video track count'])) propRows.push(['Video track count', String(doc['video track count'])]);
     if (codecText) propRows.push(['Video codecs', codecText]);
+    if (colour) {
+      if (colourType) propRows.push(['Colour type', colourType]);
+      if (primariesText) propRows.push(['Colour primaries', primariesText]);
+      if (transferText) propRows.push(['Transfer characteristics', transferText]);
+      if (matrixText) propRows.push(['Matrix coefficients', matrixText]);
+      if (rangeText) propRows.push(['Range', rangeText]);
+      if (dynamicRangeText) propRows.push(['Dynamic range', dynamicRangeText]);
+      if (typeof colour.hdr === 'boolean' && colour.hdr) propRows.push(['HDR badge', 'HDR']);
+    }
     if (encodedSize) propRows.push(['Source / encoded size', encodedSize]);
     if (displaySize) propRows.push(['Display size', displaySize]);
     if (cropText) propRows.push(['Crop (L, T, R, B)', cropText]);
@@ -1011,7 +1106,7 @@
     if (ev) propRows.push(['Engine session', `${ev.display_width}×${ev.display_height} display · ${ev.encoded_width}×${ev.encoded_height} encoded`]);
     const props = inspSection('Video Properties', { actions: [] });
     props.body.append(buildTable('VideoMetadataTable', ['Key', 'Value'], propRows, { empty: 'No video metadata reported.' }));
-    props.body.append(el('p', 'insp-note', 'Display size and crop come from the Engine session; source size from the Engine document, AVI header or loaded media metadata. Codec colour properties are not reported by the native probes.'));
+    props.body.append(el('p', 'insp-note', 'Display size and crop come from the Engine session; source size from the Engine document, AVI header or loaded media metadata. Colour primaries, transfer, matrix and range come from the MP4 video track colr box (nclx/nclc); bit depth and chroma subsampling are not parsed from bitstream headers yet.'));
     body.append(props.root);
 
     if (view.inspectorMode === 'edit') renderVideoSessionEdit(body);
@@ -1121,12 +1216,6 @@
       return;
     }
     const codecs = codecList('audio codecs');
-    const wavFormat = audioFormatText(doc);
-    const formatText = codecs.length ? codecs.join(', ') : wavFormat;
-    const channelsVal = doc.channels;
-    const channelsText = isFiniteNumber(channelsVal)
-      ? (channelsVal === 1 ? '1 (Mono)' : channelsVal === 2 ? '2 (Stereo)' : String(channelsVal))
-      : null;
     const fileName = doc['file name'] || baseName(doc.path) || null;
     const labels = engineDocument() && Array.isArray(engineDocument().audio) ? engineDocument().audio : [];
     const playable = mediaSupportsAudio();
@@ -1136,6 +1225,9 @@
     const section = inspSection('Audio', { actions: [] });
     const rows = [];
     for (let i = 0; i < count; i += 1) {
+      const track = audioTrackInfo(doc, i);
+      const trackChannels = channelsLabel(audioTrackNumber(track, 'channels', 'channels', doc));
+      const trackFormat = audioTrackFormat(doc, track);
       const mute = el('input');
       mute.type = 'checkbox';
       mute.dataset.audioMute = String(i);
@@ -1154,8 +1246,8 @@
           String(i + 1),
           el('span', 'track-name', labels[i] || `Audio ${i + 1}`),
           fileName,
-          channelsText,
-          formatText,
+          trackChannels,
+          trackFormat,
           null,
           el('span', 'avail', playable ? 'Ready' : 'Not decoded'),
           mute,
@@ -1174,16 +1266,22 @@
       return;
     }
 
+    const selectedTrack = audioTrackInfo(doc, view.selectedAudio);
+    const selFormat = audioTrackFormat(doc, selectedTrack);
+    const channelsText = channelsLabel(audioTrackNumber(selectedTrack, 'channels', 'channels', doc));
     const details = el('div', 'insp-details');
     details.dataset.panel = 'AudioDetails';
     details.append(el('h5', 'subhead', `AudioDetails · Track ${view.selectedAudio + 1}`));
-    const bitDepth = isFiniteNumber(doc['bits per sample']) ? `${doc['bits per sample']}-bit` : null;
-    const sampleRate = isFiniteNumber(doc['sample rate']) ? `${doc['sample rate']} Hz` : null;
+    const bitsVal = audioTrackNumber(selectedTrack, 'bitsPerSample', 'bits per sample', doc);
+    const bitDepth = isFiniteNumber(bitsVal) && bitsVal > 0 ? `${bitsVal}-bit` : null;
+    const rateVal = audioTrackNumber(selectedTrack, 'sampleRate', 'sample rate', doc);
+    const sampleRate = isFiniteNumber(rateVal) && rateVal > 0 ? `${rateVal} Hz` : null;
     const bitRate = wavBitRateText(doc);
     const est = estDurationMs();
     details.append(
       inspRow('Program', labels[view.selectedAudio] || `Audio ${view.selectedAudio + 1}`, { editable: true }),
-      inspRow('Format', formatText, { editable: true }),
+      inspRow('Format', selFormat, { editable: true }),
+      inspRow('Channels', channelsText, { editable: true }),
       inspRow('Bit Depth', bitDepth, { editable: true }),
       inspRow('Bit Rate', bitRate, { editable: true }),
       inspRow('Sample Rate', sampleRate, { editable: true }),
@@ -1193,9 +1291,26 @@
     const otherRows = [];
     if (isFiniteNumber(doc['audio track count'])) otherRows.push(['Audio track count', String(doc['audio track count'])]);
     if (codecs.length) otherRows.push(['Audio codecs', codecs.join(', ')]);
-    if (channelsText) otherRows.push(['Channels', channelsText]);
-    if (sampleRate) otherRows.push(['Sample rate', sampleRate]);
-    if (bitDepth) otherRows.push(['Bits per sample', bitDepth]);
+    const trackList = Array.isArray(doc.audioTracks) ? doc.audioTracks : [];
+    for (let i = 0; i < trackList.length; i += 1) {
+      const t = trackList[i];
+      if (!t || typeof t !== 'object') continue;
+      const parts = [];
+      const fmt = audioTrackFormat(doc, t);
+      if (fmt) parts.push(fmt);
+      const ch = channelsLabel(audioTrackNumber(t, 'channels', 'channels', doc));
+      if (ch) parts.push(`${ch} ch`);
+      const sr = audioTrackNumber(t, 'sampleRate', 'sample rate', doc);
+      if (isFiniteNumber(sr) && sr > 0) parts.push(`${sr} Hz`);
+      const bits = audioTrackNumber(t, 'bitsPerSample', 'bits per sample', doc);
+      if (isFiniteNumber(bits) && bits > 0) parts.push(`${bits}-bit`);
+      if (parts.length) otherRows.push([`Track ${isFiniteNumber(t.track) ? t.track : i + 1}`, parts.join(' · ')]);
+    }
+    if (!trackList.length) {
+      if (channelsText) otherRows.push(['Channels', channelsText]);
+      if (sampleRate) otherRows.push(['Sample rate', sampleRate]);
+      if (bitDepth) otherRows.push(['Bits per sample', bitDepth]);
+    }
     if (bitRate) otherRows.push(['Bit rate', bitRate]);
     const avg = derivedAvgBitrate(doc);
     if (avg && doc.format !== 'WAV') otherRows.push(['Overall average bit rate', formatBitrate(avg)]);
@@ -1210,7 +1325,7 @@
     const captions = view.engine && view.engine.captions ? view.engine.captions : null;
     const fileName = doc['file name'] || baseName(doc.path) || null;
     const est = estDurationMs();
-    const subCodecs = codecList('subtitle codecs');
+    const subCodecs = codecList('subtitleCodecs').length ? codecList('subtitleCodecs') : codecList('subtitle codecs');
     const labels = engineDocument() && Array.isArray(engineDocument().subtitles) ? engineDocument().subtitles : [];
     const formatText = subCodecs.length ? subCodecs.join(', ') : null;
 

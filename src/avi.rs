@@ -1,4 +1,5 @@
-//! Minimal AVI (RIFF) prober: main header + stream types (vids/auds/txts), std-only.
+//! Minimal AVI (RIFF) prober: main header, stream types (vids/auds/txts), video
+//! codec fourcc and audio stream format (WAVEFORMATEX channels/rate/bits), std-only.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AviInfo {
     pub width: u32,
@@ -10,40 +11,121 @@ pub struct AviInfo {
     pub audio_streams: usize,
     pub text_streams: usize,
     pub duration_millis: u64,
+    /// First video stream codec fourcc (strh fccHandler, else strf biCompression).
+    pub video_codec: String,
+    /// Audio stream formats in audio-stream order (default when strf is missing).
+    pub audio_track_info: Vec<AviAudioInfo>,
 }
 
-fn le32(d: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
+/// WAVEFORMATEX fields from an AVI audio stream `strf` chunk.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AviAudioInfo {
+    pub format_tag: u16,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub bits_per_sample: u16,
+}
+
+fn le16(d: &[u8], o: usize) -> Option<u16> {
+    d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn le32(d: &[u8], o: usize) -> Option<u32> {
+    d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn fourcc(d: &[u8]) -> String {
+    let trimmed: Vec<u8> = d.iter().copied().take_while(|&b| b != 0).collect();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        String::from_utf8_lossy(&trimmed).into_owned()
+    }
+}
+
+fn is_blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0 || b == b' ')
+}
+
+fn parse_strf(kind: &[u8; 4], strf: &[u8]) -> Option<AviAudioInfo> {
+    if kind != b"auds" || strf.len() < 16 {
+        return None;
+    }
+    Some(AviAudioInfo {
+        format_tag: le16(strf, 0).unwrap_or(0),
+        channels: le16(strf, 2).unwrap_or(0),
+        sample_rate: le32(strf, 4).unwrap_or(0),
+        bits_per_sample: le16(strf, 14).unwrap_or(0),
+    })
+}
+
+/// Parse one `strl` LIST body: associate its `strh` stream header with its `strf`.
+fn parse_strl(body: &[u8], info: &mut AviInfo) {
+    let mut kind = [0u8; 4];
+    let mut handler: Vec<u8> = Vec::new();
+    let mut strf: &[u8] = &[];
+    let mut i = 0usize;
+    while i + 8 <= body.len() {
+        let id = &body[i..i + 4];
+        let size = le32(body, i + 4).unwrap_or(0) as usize;
+        let start = i + 8;
+        let end = start.saturating_add(size).min(body.len());
+        let chunk = &body[start..end];
+        match id {
+            b"strh" if chunk.len() >= 8 => {
+                kind.copy_from_slice(&chunk[0..4]);
+                handler = chunk[4..8].to_vec();
+            }
+            b"strf" => strf = chunk,
+            _ => {}
+        }
+        i = start.saturating_add(size + (size & 1));
+    }
+    match &kind {
+        b"vids" => {
+            info.video_streams += 1;
+            let mut codec = if handler.len() == 4 && !is_blank(&handler) { fourcc(&handler) } else { String::new() };
+            // BITMAPINFOHEADER: biCompression is a fourcc at offset 16 (0 = BI_RGB).
+            if codec.is_empty() && strf.len() >= 20 && !is_blank(&strf[16..20]) {
+                codec = fourcc(&strf[16..20]);
+            }
+            if info.video_codec.is_empty() && !codec.is_empty() {
+                info.video_codec = codec;
+            }
+        }
+        b"auds" => {
+            info.audio_streams += 1;
+            info.audio_track_info.push(parse_strf(b"auds", strf).unwrap_or_default());
+        }
+        b"txts" => info.text_streams += 1,
+        _ => {}
+    }
 }
 
 fn walk_chunks<'a>(body: &'a [u8], info: &mut AviInfo) {
     let mut i = 0usize;
     while i + 8 <= body.len() {
         let id = &body[i..i + 4];
-        let size = le32(body, i + 4) as usize;
+        let size = le32(body, i + 4).unwrap_or(0) as usize;
         let start = i + 8;
         let end = start.saturating_add(size).min(body.len());
         let chunk = &body[start..end];
         match id {
             b"avih" if chunk.len() >= 40 => {
-                info.microseconds_per_frame = le32(chunk, 0);
-                info.total_frames = le32(chunk, 16);
-                info.declared_streams = le32(chunk, 24);
-                info.width = le32(chunk, 32);
-                info.height = le32(chunk, 36);
+                info.microseconds_per_frame = le32(chunk, 0).unwrap_or(0);
+                info.total_frames = le32(chunk, 16).unwrap_or(0);
+                info.declared_streams = le32(chunk, 24).unwrap_or(0);
+                info.width = le32(chunk, 32).unwrap_or(0);
+                info.height = le32(chunk, 36).unwrap_or(0);
             }
             b"LIST" if chunk.len() >= 4 => {
                 let list_type = &chunk[0..4];
-                if list_type == b"hdrl" || list_type == b"strl" {
+                if list_type == b"hdrl" {
                     walk_chunks(&chunk[4..], info);
+                } else if list_type == b"strl" {
+                    parse_strl(&chunk[4..], info);
                 }
             }
-            b"strh" if chunk.len() >= 8 => match &chunk[0..4] {
-                b"vids" => info.video_streams += 1,
-                b"auds" => info.audio_streams += 1,
-                b"txts" => info.text_streams += 1,
-                _ => {}
-            },
             _ => {}
         }
         i = start.saturating_add(size + (size & 1));

@@ -11,7 +11,7 @@ converter (Windows x64 first, portable core).
 - [x] `opensight-engine` crate: Engine plain-text command dispatcher (spec 20 §9.1), WebSocket server, URI dispatch (SW-03), analysis providers (SW-04), HDR tone-map module, WAV trim + tests
 - [x] optional runtime FFmpeg/FFprobe bridge (`ffprobe` / `frame` CLI; env overrides `OPENSIGHT_FFMPEG`, `OPENSIGHT_FFPROBE`; never a static GPL link)
 - [x] embedded Web GUI (`opensight ui <port> [file]`): layout-aligned shell — 9-menu top bar, Welcome/Recent Media screen, centre player stage with real `<video controls>` / `<audio controls>` media from `GET /api/media` (HTTP Range 206), `<img>` previews and FFmpeg `/api/frame` fallback thumbnails, transport/scrubber/jump/loop wired to the media element, live WebAudio `AnalyserNode` meters and scopes (oscilloscope while playing; frame-derived Luma/Vector/Parade when paused), right Inspector with `Container · Video · Audio · Subtitles · Time · Flags` tabs and an `Inspect | Edit` toggle, bottom dock with `Analysis` (Conflicts + `N issue(s) found`), `Scopes`, `Meters`, `Time`, `Export` (`copy` / `mp4-h264-aac` / `webm-vp9-opus` form → `POST /api/transcode` with job list), `HDR Calculator` and `Engine Console`, and a `localStorage` Preferences dialog for playback/overlay/export defaults. Assets in `ui/` compiled into the binary, loopback-only std HTTP server, no external requests
-- [ ] native demux/decode for additional open containers; codec colour metadata (bit depth, chroma, primaries, matrix, transfer, range), GOP structure, chapters, timecode tracks and per-frame flags are not parsed by the native probes yet
+- [ ] native demux/decode for additional open containers; MP4 `colr` colour metadata (primaries/transfer/matrix/range), AVI video fourcc + audio stream formats and MP4 audio/subtitle sample entries are parsed, while bit depth/chroma from bitstream headers, GOP structure, chapters, timecode tracks and per-frame flags are not parsed by the native probes yet
 - [ ] full editable-field matrix beyond the Engine session crop/display size (Video ▸ `Engine Session Edit`); native reverse playback/decode parity and conformance S-01..S-34, W-31..W-33
 
 ## Web GUI
@@ -55,15 +55,22 @@ inspected at startup). `ui/index.html`, `ui/app.js` and `ui/style.css` are embed
   - Video: `Format … Display Size` rows with the 14 **conflict badge** chips (Bit Rate, Bit Depth,
     Chroma Subsampling, Color Space, Color Primaries, Matrix Coefficients, Transfer
     Characteristics, Range, Alpha Channel, Language, Duration, Frame Rate & Field Order, Clean
-    Aperture, Pixel Aspect Ratio) that jump to the Analysis tab; `Video Properties`
-    (`VideoMetadataTable`) shows track count/codecs, source/display dimensions, Engine crop,
-    frame-rate estimate (probe fps or 25 fps stepping default) and average bitrate derived from
-    file size/duration; empty state `No Video`.
+    Aperture, Pixel Aspect Ratio) that jump to the Analysis tab. Colour Space, Colour Primaries,
+    Matrix Coefficients, Transfer Characteristics, Range and Dynamic Range come from the MP4 video
+    track `colr` box (`nclx`/`nclc`, readable names for BT.709/BT.2020/ST 2084 PQ/HLG etc.) with
+    an `HDR` badge when transfer is PQ or HLG; Format also falls back to the AVI `videoCodec`
+    fourcc. `Video Properties` (`VideoMetadataTable`) shows track count/codecs, colour details,
+    source/display dimensions, Engine crop, frame-rate estimate (probe fps or 25 fps stepping
+    default) and average bitrate derived from file size/duration; empty state `No Video`.
   - Audio: `AudioTrackTable` (Track, Name, File, Channels, Format, Language, Availability, Mute —
-    the Mute checkbox controls the player) + `AudioDetails` (`Program · Format · Bit Depth · Bit
-    Rate · Sample Rate · Language · Duration · Other`); empty state `No Audio`.
-  - Subtitles: `MetadataTable` (Track, File, Format, Language) + `SubtitleDetails`; empty state
-    `No Subtitles`; Engine caption state with `Captions On/Off/Settings` commands.
+    the Mute checkbox controls the player) feeds per-track channels and codec/format from MP4 audio
+    sample entries (`mp4a`/`alac`/`ac-3`, channels, sample rate) and AVI `strf` WAVEFORMATEX
+    (format tag, channels, sample rate, bits); WAV keeps its global format fields. `AudioDetails`
+    (`Program · Format · Channels · Bit Depth · Bit Rate · Sample Rate · Language · Duration ·
+    Other`); empty state `No Audio`.
+  - Subtitles: `MetadataTable` (Track, File, Format, Language) + `SubtitleDetails`, with per-track
+    MP4 subtitle sample-entry codecs (`wvtt`/`stpp`/`sbtl`/`tx3g`, from `subtitleCodecs`); empty
+    state `No Subtitles`; Engine caption state with `Captions On/Off/Settings` commands.
   - Time: `Timecode` (`TimecodeTable` with live player timecode), `Trim` (real Mark In/Out marks
     with Set In/Out/Clear and Go-to-mark), `Chapters` (`No chapters reported.`). Flags: `FlagsTable`
     renders the live Engine session state (Loop, Loop Trim, Captions, Audio Stream, Meters,
@@ -99,7 +106,7 @@ inspected at startup). `ui/index.html`, `ui/app.js` and `ui/style.css` are embed
 | --- | --- |
 | `GET /`, `/ui/app.js`, `/ui/style.css` | embedded assets |
 | `GET /api/state` | product/version, whether a document is open, `document`, `analysis`, and `engine` (Engine session summary: document video props, track labels, captions, stream/loop/gutter flags, server port) |
-| `POST /api/inspect` `{"path":"..."}` | everything `inspect_json` returns + `"analysis"`, plus `file created unix` / `file modified unix` timestamps for the File section |
+| `POST /api/inspect` `{"path":"..."}` | everything `inspect_json` returns + `"analysis"`, plus `file created unix` / `file modified unix` timestamps for the File section. ISO-BMFF adds `videoColour` (`track`, `colourType`, `primaries`/`primariesName`, `transfer`/`transferName`, `matrix`/`matrixName`, `fullRange`, `hdr`), `audioTracks` (`track`, `codec`, `channels`, `sampleRate`) and `subtitleCodecs`; AVI adds `videoCodec` and `audioTracks` (`formatTag`, `channels`, `sampleRate`, `bitsPerSample`) |
 | `POST /api/command` `{"command":"..."}` | `{"kind":"engine replies","command":...,"replies":[...]}` |
 | `POST /api/hdr` `{"transfer":"pq\|hlg","rgb":[r,g,b]}` | `{"kind":"hdr tone map","transfer","input","output","config"}` |
 | `GET /api/media?path=...` | local media bytes with extension-based Content-Type, `Accept-Ranges: bytes`, single-range `Range: bytes=…` → `206` + `Content-Range` (`200` full, `416` unsatisfiable, 512 MiB cap) |
@@ -116,10 +123,13 @@ port/usage, `2` unreadable warm-up file, `3` malformed media, `6` port already b
   browser cannot decode fall back to an FFmpeg `/api/frame` preview. Reverse playback, slow
   forward/backward and chapter/flag navigation remain Engine protocol commands without a local
   frame-stepping implementation.
-- Inspector tables stay honest: codec colour metadata, channels/language for non-WAV containers,
-  subtitle codecs, chapters, timecode tracks and per-frame flags are shown as `—` /
-  empty states because the native probes do not report them yet. Frame rate is only exact when
-  the probe reports it (AVI); otherwise stepping assumes 25 fps and the UI says so.
+- Inspector tables stay honest: MP4 `colr` colour metadata, MP4 audio sample-entry channels/rate
+  and subtitle codecs, and AVI video fourcc + audio channels/rate/bits are now real probe values
+  (shown as `—` only when the box/chunk is absent). Still not reported by the native probes:
+  MP4 bit depth/chroma subsampling derived from bitstream headers, HDR mastering display / MaxCLL,
+  language tags, chapters, timecode tracks, per-frame flags, and colour/channel details for
+  Matroska/MPEG-TS. Frame rate is only exact when the probe reports it (AVI); otherwise stepping
+  assumes 25 fps and the UI says so.
 - Timeline GOP / datarate / audio-waveform layers are not decoded; the strip provides the real
   ruler, zoom, display-mode readout, click-to-seek and live playhead. Scopes render live audio
   while playing and frame-pixel derived plots when paused/silent.

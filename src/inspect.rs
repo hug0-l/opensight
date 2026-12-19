@@ -21,6 +21,39 @@ fn file_name(path: &str) -> &str {
 /// `image properties` JSON, or `Err("unrecognised or malformed media")`.
 pub fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
     if let Ok(info) = mp4::probe_mp4(bytes) {
+        let video_colour: Vec<Value> = info
+            .video_colour
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let colour_type = if c.colour_type.is_empty() { Value::Null } else { json!(c.colour_type) };
+                json!({
+                    "track": i + 1,
+                    "colourType": colour_type,
+                    "primaries": c.primaries,
+                    "primariesName": c.primaries.map(mp4::colour_primaries_name),
+                    "transfer": c.transfer,
+                    "transferName": c.transfer.map(mp4::transfer_characteristics_name),
+                    "matrix": c.matrix,
+                    "matrixName": c.matrix.map(mp4::matrix_coefficients_name),
+                    "fullRange": c.full_range,
+                    "hdr": c.is_hdr(),
+                })
+            })
+            .collect();
+        let audio_tracks: Vec<Value> = info
+            .audio_track_info
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                json!({
+                    "track": i + 1,
+                    "codec": t.codec,
+                    "channels": t.channels,
+                    "sampleRate": t.sample_rate,
+                })
+            })
+            .collect();
         return Ok(json!({
             "kind": "container properties", "format": "ISO-BMFF",
             "path": path,
@@ -36,6 +69,9 @@ pub fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
             "subtitle track count": info.subtitle_tracks,
             "video codecs": info.video_codecs,
             "audio codecs": info.audio_codecs,
+            "subtitleCodecs": info.subtitle_codecs,
+            "videoColour": video_colour,
+            "audioTracks": audio_tracks,
         }));
     }
     if let Ok(info) = wav::probe_wav(bytes) {
@@ -62,6 +98,20 @@ pub fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
         }));
     }
     if let Ok(info) = avi::probe_avi(bytes) {
+        let audio_tracks: Vec<Value> = info
+            .audio_track_info
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                json!({
+                    "track": i + 1,
+                    "formatTag": t.format_tag,
+                    "channels": t.channels,
+                    "sampleRate": t.sample_rate,
+                    "bitsPerSample": t.bits_per_sample,
+                })
+            })
+            .collect();
         return Ok(json!({
             "kind": "container properties", "format": "AVI",
             "path": path,
@@ -74,6 +124,8 @@ pub fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
             "video track count": info.video_streams,
             "audio track count": info.audio_streams,
             "subtitle track count": info.text_streams,
+            "videoCodec": info.video_codec,
+            "audioTracks": audio_tracks,
         }));
     }
     if let Ok(info) = ebml::probe_ebml(bytes) {

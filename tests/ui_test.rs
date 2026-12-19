@@ -77,6 +77,94 @@ fn sample_mp4() -> Vec<u8> {
     [ftyp, moov, mdat].concat()
 }
 
+fn trak_with_entry(handler: &str, entry: Vec<u8>) -> Vec<u8> {
+    let mut hdlr = vec![0u8; 8];
+    hdlr.extend_from_slice(handler.as_bytes());
+    hdlr.extend_from_slice(&[0u8; 12]);
+    let mut stsd = vec![0u8; 8];
+    stsd[7] = 1;
+    stsd.extend(entry);
+    let stbl = bx("stbl", &bx("stsd", &stsd));
+    let minf = bx("minf", &stbl);
+    bx("trak", &bx("mdia", &[bx("hdlr", &hdlr), minf].concat()))
+}
+
+/// MP4 carrying HDR10 colr nclx, a stereo 48 kHz mp4a entry and a wvtt subtitle entry.
+fn sample_mp4_rich() -> Vec<u8> {
+    let mut ftyp_body = b"isom".to_vec();
+    ftyp_body.extend_from_slice(&[0, 0, 2, 0]);
+    ftyp_body.extend_from_slice(b"isommp42");
+    let ftyp = bx("ftyp", &ftyp_body);
+    let mut mvhd = vec![0u8; 20];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&2000u32.to_be_bytes());
+    let mut moov_body = bx("mvhd", &mvhd);
+
+    let mut visual = vec![0u8; 78];
+    visual[24..26].copy_from_slice(&3840u16.to_be_bytes());
+    visual[26..28].copy_from_slice(&2160u16.to_be_bytes());
+    let mut colr = b"nclx".to_vec();
+    colr.extend_from_slice(&9u16.to_be_bytes());
+    colr.extend_from_slice(&16u16.to_be_bytes());
+    colr.extend_from_slice(&9u16.to_be_bytes());
+    colr.push(0x80);
+    visual.extend(bx("colr", &colr));
+    moov_body.extend(trak_with_entry("vide", bx("hvc1", &visual)));
+
+    let mut audio = vec![0u8; 28];
+    audio[16..18].copy_from_slice(&2u16.to_be_bytes());
+    audio[24..28].copy_from_slice(&(48000u32 << 16).to_be_bytes());
+    moov_body.extend(trak_with_entry("soun", bx("mp4a", &audio)));
+
+    moov_body.extend(trak_with_entry("subt", bx("wvtt", &[0u8; 8])));
+    let moov = bx("moov", &moov_body);
+    [ftyp, moov, bx("mdat", &[0u8; 8])].concat()
+}
+
+/// Minimal RIFF/AVI with an H264 video stream and a stereo 48 kHz 16-bit PCM audio stream.
+fn sample_avi() -> Vec<u8> {
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = id.to_vec();
+        v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        v.extend_from_slice(body);
+        if body.len() % 2 == 1 { v.push(0); }
+        v
+    }
+    fn list(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut inner = kind.to_vec();
+        inner.extend_from_slice(body);
+        chunk(b"LIST", &inner)
+    }
+    let mut avih = vec![0u8; 56];
+    avih[0..4].copy_from_slice(&33367u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&300u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&2u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&1280u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&720u32.to_le_bytes());
+    let mut vstrh = vec![0u8; 56];
+    vstrh[0..4].copy_from_slice(b"vids");
+    vstrh[4..8].copy_from_slice(b"H264");
+    let mut astrh = vec![0u8; 56];
+    astrh[0..4].copy_from_slice(b"auds");
+    let mut strf = vec![0u8; 18];
+    strf[0..2].copy_from_slice(&1u16.to_le_bytes());
+    strf[2..4].copy_from_slice(&2u16.to_le_bytes());
+    strf[4..8].copy_from_slice(&48000u32.to_le_bytes());
+    strf[14..16].copy_from_slice(&16u16.to_le_bytes());
+    let hdrl = list(
+        b"hdrl",
+        &[
+            chunk(b"avih", &avih),
+            list(b"strl", &chunk(b"strh", &vstrh)),
+            list(b"strl", &[chunk(b"strh", &astrh), chunk(b"strf", &strf)].concat()),
+        ]
+        .concat(),
+    );
+    let mut body = b"AVI ".to_vec();
+    body.extend_from_slice(&hdrl);
+    chunk(b"RIFF", &body)
+}
+
 /// Minimal 16-bit mono PCM WAV: 8000 Hz, 1600 data bytes (0.1 s).
 fn sample_wav() -> Vec<u8> {
     let data_len: u32 = 800 * 2;
@@ -356,6 +444,59 @@ fn inspect_route_probes_media_analyses_and_feeds_state_and_console() {
 
     let _ = std::fs::remove_file(&mp4);
     let _ = std::fs::remove_file(&wav);
+}
+
+#[test]
+fn inspect_route_exposes_colour_audio_subtitle_and_avi_metadata() {
+    let mp4 = temp_file("inspect_rich", "mp4", &sample_mp4_rich());
+    let mp4_str = mp4.to_str().unwrap().to_string();
+    let mut state = UiState::new();
+
+    let resp = state.handle(&post("/api/inspect", json!({ "path": mp4_str })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    let v = body_json(&resp);
+    assert_eq!(v["format"], "ISO-BMFF");
+    // New fields are present and backward-compatible existing fields remain.
+    assert_eq!(v["video codecs"], json!(["hvc1"]));
+    assert_eq!(v["subtitleCodecs"], json!(["wvtt"]));
+    let colour = &v["videoColour"][0];
+    assert_eq!(colour["track"], 1);
+    assert_eq!(colour["colourType"], "nclx");
+    assert_eq!(colour["primaries"], 9);
+    assert_eq!(colour["primariesName"], "BT.2020");
+    assert_eq!(colour["transfer"], 16);
+    assert_eq!(colour["transferName"], "SMPTE ST 2084 (PQ)");
+    assert_eq!(colour["matrix"], 9);
+    assert_eq!(colour["matrixName"], "BT.2020 non-constant luminance");
+    assert_eq!(colour["fullRange"], true);
+    assert_eq!(colour["hdr"], true);
+    assert_eq!(v["audioTracks"][0]["track"], 1);
+    assert_eq!(v["audioTracks"][0]["codec"], "mp4a");
+    assert_eq!(v["audioTracks"][0]["channels"], 2);
+    assert_eq!(v["audioTracks"][0]["sampleRate"], 48000);
+    // /api/state carries the same document fields.
+    let s = body_json(&state.handle(&get("/api/state")));
+    assert_eq!(s["document"]["videoColour"][0]["colourType"], "nclx");
+    assert_eq!(s["document"]["audioTracks"][0]["sampleRate"], 48000);
+    assert_eq!(s["document"]["subtitleCodecs"], json!(["wvtt"]));
+    // UI assets consume the new fields and render an HDR badge.
+    for needle in ["videoColour", "audioTracks", "subtitleCodecs", "hdr-badge"] {
+        assert!(APP_JS.contains(needle), "app.js missing metadata wiring: {needle}");
+    }
+    let _ = std::fs::remove_file(&mp4);
+
+    let avi = temp_file("inspect_rich", "avi", &sample_avi());
+    let avi_str = avi.to_str().unwrap().to_string();
+    let resp = state.handle(&post("/api/inspect", json!({ "path": avi_str })));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    let v = body_json(&resp);
+    assert_eq!(v["format"], "AVI");
+    assert_eq!(v["videoCodec"], "H264");
+    assert_eq!(v["audioTracks"][0]["formatTag"], 1);
+    assert_eq!(v["audioTracks"][0]["channels"], 2);
+    assert_eq!(v["audioTracks"][0]["sampleRate"], 48000);
+    assert_eq!(v["audioTracks"][0]["bitsPerSample"], 16);
+    let _ = std::fs::remove_file(&avi);
 }
 
 #[test]
