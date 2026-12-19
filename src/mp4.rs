@@ -398,8 +398,10 @@ pub fn probe_mp4(data: &[u8]) -> Result<Mp4Info, String> {
     let top = boxes(data)?;
     let mut info = Mp4Info::default();
     let mut moov: Option<&[u8]> = None;
+    let mut saw_ftyp = false;
     for (typ, body) in &top {
         if typ == "ftyp" {
+            saw_ftyp = true;
             if body.len() < 8 {
                 return Err("bad ftyp".into());
             }
@@ -413,7 +415,12 @@ pub fn probe_mp4(data: &[u8]) -> Result<Mp4Info, String> {
             moov = Some(body);
         }
     }
-    let Some(moov) = moov else { return Ok(info); };
+    let Some(moov) = moov else {
+        if saw_ftyp {
+            return Ok(info);
+        }
+        return Err("not ISO-BMFF (no ftyp or moov box)".into());
+    };
     for (typ, body) in boxes(moov)? {
         if typ == "mvhd" {
             if body.len() < 4 {

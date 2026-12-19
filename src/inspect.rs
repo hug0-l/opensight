@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::analysis::{AnalysisContext, AnalysisEngine};
 use crate::hdr::{self, ToneMapConfig};
-use crate::{avi, ebml, image, mpegts, mp4, wav};
+use crate::{avi, ebml, gxf, image, mpegts, mp4, mxf, wav};
 
 fn file_name(path: &str) -> &str {
     std::path::Path::new(path)
@@ -139,6 +139,75 @@ pub fn inspect_json(path: &str, bytes: &[u8]) -> Result<Value, String> {
             "video track count": info.video_tracks,
             "audio track count": info.audio_tracks,
             "subtitle track count": info.subtitle_tracks,
+        }));
+    }
+    if let Ok(info) = mxf::probe_mxf(bytes) {
+        return Ok(json!({
+            "kind": "container properties", "format": "MXF",
+            "path": path,
+            "file name": file_name(path),
+            "size": bytes.len(),
+            "mxf version": format!("{}.{}", info.major_version, info.minor_version),
+            "kag size": info.kag_size,
+            "operational pattern": info.operational_pattern_name,
+            "operational pattern ul": info.operational_pattern,
+            "essence containers": info.essence_containers,
+            "klv packets": info.klv_packets,
+            "partition packs": info.partition_packs,
+            "body partitions": info.body_partitions,
+            "footer partitions": info.footer_partitions,
+            "footer partition offset": info.footer_partition,
+            "video track count": info.video_track_count(),
+            "audio track count": info.audio_track_count(),
+            "subtitle track count": 0,
+            "descriptors": {
+                "cdci": info.cdci_descriptors,
+                "rgba": info.rgba_descriptors,
+                "pcm": info.pcm_descriptors,
+                "wave": info.wave_descriptors,
+                "mpeg2": info.mpeg2_descriptors,
+                "avc": info.avc_descriptors,
+                "multiple": info.multiple_descriptors,
+                "file": info.file_descriptors,
+            },
+            "primer pack": info.has_primer_pack,
+            "sequences": info.sequences,
+            "source clips": info.source_clips,
+        }));
+    }
+    if let Ok(info) = gxf::probe_gxf(bytes) {
+        let tracks: Vec<Value> = info
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                json!({
+                    "index": i,
+                    "type": t.track_type,
+                    "id": t.track_id,
+                    "media": t.media,
+                    "fps": if t.fps_den > 0 { format!("{}/{}", t.fps_num, t.fps_den) } else { String::new() },
+                    "lines": t.lines,
+                    "name": t.name,
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "kind": "container properties", "format": "GXF",
+            "path": path,
+            "file name": file_name(path),
+            "size": bytes.len(),
+            "material name": info.material_name,
+            "first field": info.first_field,
+            "last field": info.last_field,
+            "material size": info.material_size,
+            "fps": format!("{}/{}", info.fps_num, info.fps_den),
+            "video track count": info.video_tracks,
+            "audio track count": info.audio_tracks,
+            "subtitle track count": 0,
+            "media packets": info.media_packets,
+            "has eos": info.has_eos,
+            "tracks": tracks,
         }));
     }
     if let Ok(img) = image::probe_image(bytes) {

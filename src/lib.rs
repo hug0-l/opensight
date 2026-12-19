@@ -13,6 +13,8 @@ pub mod itunes_build;
 pub mod loudness;
 pub mod mpegts;
 pub mod mp4;
+pub mod mxf;
+pub mod gxf;
 pub mod timecode;
 pub mod tone_map_cpu;
 pub mod ui;

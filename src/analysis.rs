@@ -72,6 +72,8 @@ pub enum MediaProbe {
     Avi(avi::AviInfo),
     Ebml(ebml::MkvInfo),
     Image(image::ImageInfo),
+    Mxf(crate::mxf::MxfInfo),
+    Gxf(crate::gxf::GxfInfo),
 }
 
 impl MediaProbe {
@@ -83,6 +85,8 @@ impl MediaProbe {
             MediaProbe::Avi(_) => "AVI",
             MediaProbe::Ebml(_) => "Matroska",
             MediaProbe::Image(img) => img.format,
+            MediaProbe::Mxf(_) => "MXF",
+            MediaProbe::Gxf(_) => "GXF",
         }
     }
 
@@ -96,6 +100,7 @@ impl MediaProbe {
             MediaProbe::Avi(a) => Some(a.text_streams),
             MediaProbe::Ebml(e) => Some(e.subtitle_tracks),
             MediaProbe::Image(_) => None,
+            MediaProbe::Mxf(_) | MediaProbe::Gxf(_) => Some(0),
         }
     }
 
@@ -108,6 +113,8 @@ impl MediaProbe {
             MediaProbe::Avi(a) => Some(a.audio_streams),
             MediaProbe::Ebml(e) => Some(e.audio_tracks),
             MediaProbe::Image(_) => None,
+            MediaProbe::Mxf(m) => Some(m.audio_track_count()),
+            MediaProbe::Gxf(g) => Some(g.audio_tracks),
         }
     }
 }
@@ -128,6 +135,12 @@ pub fn probe_media(bytes: &[u8]) -> Option<MediaProbe> {
     }
     if let Ok(info) = ebml::probe_ebml(bytes) {
         return Some(MediaProbe::Ebml(info));
+    }
+    if let Ok(info) = crate::mxf::probe_mxf(bytes) {
+        return Some(MediaProbe::Mxf(info));
+    }
+    if let Ok(info) = crate::gxf::probe_gxf(bytes) {
+        return Some(MediaProbe::Gxf(info));
     }
     if let Ok(info) = image::probe_image(bytes) {
         return Some(MediaProbe::Image(info));
@@ -338,6 +351,52 @@ impl AnalysisProvider for ContainerSanityProvider {
                             e.track_entries
                         ),
                     ));
+                }
+            }
+            MediaProbe::Mxf(m) => {
+                out.push(Finding::info(
+                    "container-ok",
+                    format!(
+                        "MXF: {} ({}), {} video / {} audio essence descriptor(s), {} KLV packet(s)",
+                        m.operational_pattern_name,
+                        m.operational_pattern,
+                        m.video_track_count(),
+                        m.audio_track_count(),
+                        m.klv_packets
+                    ),
+                ));
+                if m.video_track_count() + m.audio_track_count() == 0 {
+                    out.push(Finding::warning(
+                        "mxf-no-essence-descriptors",
+                        "MXF: no CDCI/RGBA/MPEG-2/AVC video or PCM/Wave audio descriptors found in header metadata",
+                    ));
+                }
+                if m.essence_containers.is_empty() {
+                    out.push(Finding::warning(
+                        "mxf-no-essence-containers",
+                        "MXF: partition pack declares no essence containers",
+                    ));
+                }
+                if m.footer_partition == 0 {
+                    out.push(Finding::warning(
+                        "mxf-no-footer-partition",
+                        "MXF: partition pack footer partition offset is zero (possibly incomplete file)",
+                    ));
+                }
+            }
+            MediaProbe::Gxf(g) => {
+                out.push(Finding::info(
+                    "container-ok",
+                    format!(
+                        "GXF: {} video / {} audio / {} data track(s), {} media packet(s), {}/{} fps",
+                        g.video_tracks, g.audio_tracks, g.data_tracks, g.media_packets, g.fps_num, g.fps_den
+                    ),
+                ));
+                if g.video_tracks + g.audio_tracks == 0 {
+                    out.push(Finding::warning("gxf-no-tracks", "GXF: MAP packet declares no video or audio tracks"));
+                }
+                if !g.has_eos {
+                    out.push(Finding::warning("gxf-no-eos", "GXF: no EOS packet found (possibly truncated stream)"));
                 }
             }
             MediaProbe::Image(img) => {
