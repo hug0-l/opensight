@@ -132,6 +132,119 @@ pub fn transcode(input: &str, output: &str, extra_args: &[String]) -> Result<(),
     Ok(())
 }
 
+/// Hardware-accelerated transcode with explicit policy/resource controls.
+///
+/// `explicit_encoder` (for example `h264_amf` or `libx264`) overrides vendor
+/// selection; otherwise `opts` (`codec`, `prefer`, `force_gpu`, ...) resolves
+/// the encoder via [`crate::hwaccel::resolve_encoder`]. Hardware runs that fail
+/// at runtime fall back to the CPU encoder unless `force_gpu` is set.
+pub fn transcode_hw(
+    input: &str,
+    output: &str,
+    extra_args: &[String],
+    opts: &crate::hwaccel::EncodeOptions,
+    explicit_encoder: Option<&str>,
+) -> Result<Value, String> {
+    let codec = opts
+        .codec
+        .clone()
+        .unwrap_or_else(|| "h264".to_string());
+    let (mut encoder, mut hardware, mut vendor) = match explicit_encoder {
+        Some(enc) if !enc.trim().is_empty() => {
+            let enc = enc.trim();
+            let cpu = enc.starts_with("lib") || enc == "copy";
+            (
+                enc.to_string(),
+                !cpu,
+                if cpu { "cpu".to_string() } else { crate::hwaccel::encoder_vendor(enc).to_string() },
+            )
+        }
+        _ => crate::hwaccel::resolve_encoder(&codec, opts)?,
+    };
+    let has_extra_vcodec = extra_args
+        .iter()
+        .any(|a| a == "-c:v" || a == "-vcodec" || a == "-codec:v");
+    let inject = !has_extra_vcodec;
+    let _slot = crate::hwaccel::acquire_job_slot(crate::hwaccel::max_jobs());
+    let run = |encoder: &str, hardware: bool| -> Result<(), String> {
+        let mut args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-y".into(),
+        ];
+        args.extend(opts.global_args());
+        args.push("-i".into());
+        args.push(input.to_string());
+        args.extend(extra_args.iter().cloned());
+        if inject {
+            args.extend(["-c:v".into(), encoder.to_string()]);
+            if !hardware && (encoder == "libx264" || encoder == "libx265") {
+                args.extend(["-preset".into(), "veryfast".into(), "-pix_fmt".into(), "yuv420p".into()]);
+            }
+            if let Some(bitrate) = &opts.bitrate {
+                args.extend([
+                    "-b:v".into(),
+                    bitrate.clone(),
+                    "-maxrate".into(),
+                    bitrate.clone(),
+                    "-bufsize".into(),
+                    bitrate.clone(),
+                ]);
+            }
+            let has_audio = extra_args
+                .iter()
+                .any(|a| a == "-c:a" || a == "-acodec" || a == "-codec:a" || a == "-an");
+            if !has_audio {
+                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
+            }
+        }
+        args.extend(["-threads".into(), opts.threads.max(1).to_string()]);
+        args.push(output.to_string());
+        let mut cmd = Command::new(ffmpeg_bin());
+        cmd.args(&args);
+        crate::hwaccel::apply_low_priority(&mut cmd, opts.low_priority);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("ffmpeg not runnable: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("ffmpeg failed: {}", err.trim()));
+        }
+        Ok(())
+    };
+    let mut used_encoder = encoder.clone();
+    let mut used_hw = hardware;
+    let mut used_vendor = vendor.clone();
+    if let Err(first_err) = run(&used_encoder, used_hw) {
+        if inject && used_hw && !opts.force_gpu {
+            used_encoder = crate::hwaccel::cpu_encoder(&codec).to_string();
+            used_hw = false;
+            used_vendor = "cpu".into();
+            run(&used_encoder, used_hw)?;
+        } else {
+            return Err(first_err);
+        }
+    }
+    let size = std::fs::metadata(output).ok().map(|m| m.len());
+    encoder = used_encoder.clone();
+    hardware = used_hw;
+    vendor = used_vendor.clone();
+    Ok(json!({
+        "size": size,
+        "codec": codec,
+        "encoder": if inject { encoder } else { "custom-args".into() },
+        "vendor": if inject { vendor } else { "custom".into() },
+        "hardware": inject && hardware,
+        "force_gpu": opts.force_gpu,
+        "prefer": opts.prefer,
+        "threads": opts.threads,
+        "filter_threads": opts.filter_threads,
+        "max_jobs": crate::hwaccel::max_jobs(),
+        "low_priority": opts.low_priority,
+    }))
+}
+
 /// CPU tone-map options for the transcode path.
 ///
 /// The decoded frame is converted to 64-bit RGBA (`rgba64le`) by FFmpeg without

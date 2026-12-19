@@ -323,6 +323,16 @@ impl UiState {
                 "POST" => Self::api_transcode(&req.body),
                 _ => method_not_allowed("POST"),
             },
+            "/api/hwaccel" => match method.as_str() {
+                "GET" => {
+                    let params = parse_query(query);
+                    let probe = params
+                        .iter()
+                        .any(|(k, v)| k == "probe" && (v == "1" || v.eq_ignore_ascii_case("true")));
+                    Response::json(200, crate::hwaccel::capabilities_json(probe))
+                }
+                _ => method_not_allowed("GET"),
+            },
             "/api/loudness" => match method.as_str() {
                 "POST" => Self::api_loudness(&req.body),
                 _ => method_not_allowed("POST"),
@@ -545,6 +555,53 @@ impl UiState {
             if !std::path::Path::new(input).is_file() {
                 return Err(ApiError::new(404, format!("input file not found: {input}")));
             }
+            // Optional hardware-acceleration / resource policy for the encode.
+            let encode_keys = [
+                "codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate",
+                "low_priority", "hwaccel", "encoder",
+            ];
+            let encode_requested = encode_keys
+                .iter()
+                .any(|k| v.get(*k).is_some_and(|x| !x.is_null()));
+            let mut encode_opts: Option<crate::hwaccel::EncodeOptions> = None;
+            let mut explicit_encoder: Option<String> = None;
+            if encode_requested {
+                let obj = v
+                    .as_object()
+                    .ok_or_else(|| ApiError::bad_request("request body must be a JSON object"))?;
+                let mut opts = crate::hwaccel::EncodeOptions::from_json(obj)
+                    .map_err(ApiError::bad_request)?;
+                if let Some(h) = v.get("hwaccel").filter(|h| !h.is_null()) {
+                    let h = h
+                        .as_str()
+                        .ok_or_else(|| ApiError::bad_request("\"hwaccel\" must be a string"))?
+                        .trim()
+                        .to_ascii_lowercase();
+                    match h.as_str() {
+                        "auto" => {}
+                        "force" | "force_gpu" => opts.force_gpu = true,
+                        "cpu" | "none" => opts.prefer = "cpu".into(),
+                        "nvidia" | "amd" | "intel" | "microsoft" | "vaapi" => opts.prefer = h,
+                        _ => {
+                            return Err(ApiError::bad_request(
+                                "\"hwaccel\" must be auto, force, cpu, nvidia, amd, intel, microsoft or vaapi",
+                            ))
+                        }
+                    }
+                }
+                if let Some(e) = v.get("encoder").filter(|e| !e.is_null()) {
+                    let e = e
+                        .as_str()
+                        .ok_or_else(|| ApiError::bad_request("\"encoder\" must be a string"))?;
+                    if !e.trim().is_empty() {
+                        explicit_encoder = Some(e.trim().to_string());
+                    }
+                }
+                if opts.codec.is_none() {
+                    opts.codec = Some("h264".into());
+                }
+                encode_opts = Some(opts);
+            }
             if let Some(tm) = v.get("tone_map").filter(|tm| !tm.is_null()) {
                 let cfg = parse_tone_map_option(tm)?;
                 let report = crate::ffmpeg::transcode_tone_map_cpu(input, output, &cfg, &args)
@@ -575,6 +632,28 @@ impl UiState {
                         "frameRate": report["frameRate"],
                     },
                 }));
+            }
+            if let Some(opts) = encode_opts {
+                let report = crate::ffmpeg::transcode_hw(
+                    input,
+                    output,
+                    &args,
+                    &opts,
+                    explicit_encoder.as_deref(),
+                )
+                .map_err(|e| ApiError::new(422, e))?;
+                let mut resp = json!({
+                    "kind": "transcoded",
+                    "input": input,
+                    "output": output,
+                    "args": args,
+                });
+                if let (Some(obj), Some(rep)) = (resp.as_object_mut(), report.as_object()) {
+                    for (k, val) in rep {
+                        obj.insert(k.clone(), val.clone());
+                    }
+                }
+                return Ok(resp);
             }
             crate::ffmpeg::transcode(input, output, &args)
                 .map_err(|e| ApiError::new(422, e))?;

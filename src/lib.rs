@@ -6,6 +6,7 @@ pub mod ebml;
 pub mod engine;
 pub mod ffmpeg;
 pub mod hdr;
+pub mod hwaccel;
 pub mod image;
 pub mod inspect;
 pub mod itunes;
