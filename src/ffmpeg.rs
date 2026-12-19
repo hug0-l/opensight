@@ -145,44 +145,38 @@ pub fn transcode_hw(
     opts: &crate::hwaccel::EncodeOptions,
     explicit_encoder: Option<&str>,
 ) -> Result<Value, String> {
-    let codec = opts
-        .codec
-        .clone()
-        .unwrap_or_else(|| "h264".to_string());
-    let (mut encoder, mut hardware, mut vendor) = match explicit_encoder {
-        Some(enc) if !enc.trim().is_empty() => {
-            let enc = enc.trim();
-            let cpu = enc.starts_with("lib") || enc == "copy";
-            (
-                enc.to_string(),
-                !cpu,
-                if cpu { "cpu".to_string() } else { crate::hwaccel::encoder_vendor(enc).to_string() },
-            )
+    let mut eff = opts.clone();
+    if let Some(ex) = explicit_encoder {
+        if !ex.trim().is_empty() {
+            eff.encoder = Some(ex.trim().to_string());
         }
-        _ => crate::hwaccel::resolve_encoder(&codec, opts)?,
-    };
+    }
+    let codec = crate::hwaccel::requested_codec(&eff).unwrap_or_else(|| "h264".to_string());
+    let (mut encoder, mut hardware, mut vendor) = crate::hwaccel::resolve_encoder(&codec, &eff)?;
     let has_extra_vcodec = extra_args
         .iter()
         .any(|a| a == "-c:v" || a == "-vcodec" || a == "-codec:v");
     let inject = !has_extra_vcodec;
-    let _slot = crate::hwaccel::acquire_job_slot(crate::hwaccel::max_jobs());
+    let _slot = crate::hwaccel::acquire_job(&encoder, eff.threads, None)?;
     let run = |encoder: &str, hardware: bool| -> Result<(), String> {
+        let encoder_extras = eff.encoder_args(encoder)?;
         let mut args: Vec<String> = vec![
             "-hide_banner".into(),
             "-loglevel".into(),
             "error".into(),
             "-y".into(),
         ];
-        args.extend(opts.global_args());
+        args.extend(eff.global_args());
         args.push("-i".into());
         args.push(input.to_string());
         args.extend(extra_args.iter().cloned());
         if inject {
             args.extend(["-c:v".into(), encoder.to_string()]);
+            args.extend(encoder_extras);
             if !hardware && (encoder == "libx264" || encoder == "libx265") {
                 args.extend(["-preset".into(), "veryfast".into(), "-pix_fmt".into(), "yuv420p".into()]);
             }
-            if let Some(bitrate) = &opts.bitrate {
+            if let Some(bitrate) = &eff.bitrate {
                 args.extend([
                     "-b:v".into(),
                     bitrate.clone(),
@@ -199,11 +193,11 @@ pub fn transcode_hw(
                 args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
             }
         }
-        args.extend(["-threads".into(), opts.threads.max(1).to_string()]);
+        args.extend(["-threads".into(), eff.threads.max(1).to_string()]);
         args.push(output.to_string());
         let mut cmd = Command::new(ffmpeg_bin());
         cmd.args(&args);
-        crate::hwaccel::apply_low_priority(&mut cmd, opts.low_priority);
+        crate::hwaccel::apply_low_priority(&mut cmd, eff.low_priority);
         let out = cmd
             .output()
             .map_err(|e| format!("ffmpeg not runnable: {e}"))?;
@@ -217,7 +211,7 @@ pub fn transcode_hw(
     let mut used_hw = hardware;
     let mut used_vendor = vendor.clone();
     if let Err(first_err) = run(&used_encoder, used_hw) {
-        if inject && used_hw && !opts.force_gpu {
+        if inject && used_hw && !eff.force_gpu {
             used_encoder = crate::hwaccel::cpu_encoder(&codec).to_string();
             used_hw = false;
             used_vendor = "cpu".into();
@@ -236,12 +230,13 @@ pub fn transcode_hw(
         "encoder": if inject { encoder } else { "custom-args".into() },
         "vendor": if inject { vendor } else { "custom".into() },
         "hardware": inject && hardware,
-        "force_gpu": opts.force_gpu,
-        "prefer": opts.prefer,
-        "threads": opts.threads,
-        "filter_threads": opts.filter_threads,
+        "force_gpu": eff.force_gpu,
+        "prefer": eff.prefer,
+        "device": eff.device,
+        "threads": eff.threads,
+        "filter_threads": eff.filter_threads,
         "max_jobs": crate::hwaccel::max_jobs(),
-        "low_priority": opts.low_priority,
+        "low_priority": eff.low_priority,
     }))
 }
 

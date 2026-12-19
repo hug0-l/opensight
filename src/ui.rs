@@ -558,7 +558,7 @@ impl UiState {
             // Optional hardware-acceleration / resource policy for the encode.
             let encode_keys = [
                 "codec", "prefer", "force_gpu", "threads", "filter_threads", "bitrate",
-                "low_priority", "hwaccel", "encoder",
+                "low_priority", "hwaccel", "encoder", "device", "gpu",
             ];
             let encode_requested = encode_keys
                 .iter()
@@ -641,7 +641,13 @@ impl UiState {
                     &opts,
                     explicit_encoder.as_deref(),
                 )
-                .map_err(|e| ApiError::new(422, e))?;
+                .map_err(|e| {
+                    if e.starts_with("capacity:") {
+                        ApiError::new(429, e)
+                    } else {
+                        ApiError::new(422, e)
+                    }
+                })?;
                 let mut resp = json!({
                     "kind": "transcoded",
                     "input": input,

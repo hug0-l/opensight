@@ -319,15 +319,27 @@ port/usage, `2` unreadable warm-up file, `3` malformed media, `6` port already b
 ## Hardware acceleration
 
 - `GET /api/hwaccel[?probe=1]` reports listed hardware encoders (Intel QSV, AMD AMF, NVIDIA
-  NVENC, Microsoft MF, VAAPI) with active-probe usability, the selected encoder per codec and the
-  current resource policy (`threads`, `filter_threads`, `max_jobs`, `low_priority`).
-- `POST /api/transcode` accepts optional `codec` (`h264`/`hevc`/`av1`), `prefer`
-  (`auto`/`nvidia`/`amd`/`intel`/`microsoft`/`vaapi`/`cpu`), `force_gpu`, `encoder`,
-  `hwaccel` (`auto`/`force`/`cpu`/vendor), `threads`, `filter_threads`, `bitrate` and
+  NVENC, Microsoft MF, VAAPI) with active-probe usability, per-codec `choices` (CPU encoder plus
+  usable hardware encoders with `device_selectable`), `selected`, and a live `capacity` object
+  (active jobs/threads per encoder, policy limits, CPU load, memory headroom, optional NVIDIA GPU
+  utilization when `nvidia-smi` is available).
+- `POST /api/transcode` accepts optional `codec` (`h264`/`hevc`/`av1`), `prefer` (vendor or
+  comma-separated/array preference order such as `nvidia,amd,intel,cpu`), `force_gpu`, explicit
+  `encoder` (e.g. `h264_amf`, `h264_nvenc`, `libx264`), `device`/`gpu` (NVENC GPU index passed as
+  `-gpu N`), `hwaccel` (`auto`/`force`/`cpu`/vendor), `threads`, `filter_threads`, `bitrate` and
   `low_priority`. `force_gpu: true` fails with HTTP 422 when no usable hardware encoder matches,
   instead of silently using the CPU; otherwise runtime hardware failures fall back to the CPU
-  encoder. Transcodes are serialized by a job semaphore (`OC_HWACCEL_MAX_JOBS`, default 1) and run
-  at Windows below-normal priority; `OC_ENCODE_THREADS` / `OC_FILTER_THREADS` set thread defaults.
+  encoder. CPU/vendor choices are always explicit in the report.
+- Capacity check: before a job starts, the request is admitted only when CPU load is within
+  `max_cpu_percent` (default 70%), free memory is above the reserve (default 512 MB), optional GPU
+  utilization is within `max_gpu_percent` (default 85%), total jobs are below `max_jobs` (default
+  `clamp(logical_cpus/4, 1, 4)`), per-hardware-encoder sessions are below the limit (default 2),
+  and the requested threads fit the CPU thread budget. Requests wait up to
+  `OC_HWACCEL_QUEUE_WAIT_MS` (default 30000 ms) and then fail with HTTP 429 and a `capacity:` error;
+  excessive thread requests are rejected immediately. Environment overrides:
+  `OC_HWACCEL_MAX_JOBS`, `OC_HWACCEL_MAX_ENCODER_JOBS`, `OC_HWACCEL_MAX_CPU_PERCENT`,
+  `OC_HWACCEL_MAX_GPU_PERCENT`, `OC_HWACCEL_MIN_FREE_MEMORY_MB`, `OC_HWACCEL_QUEUE_WAIT_MS`,
+  `OC_ENCODE_THREADS`, `OC_FILTER_THREADS`. ffmpeg runs at Windows below-normal priority.
 - The CPU LUT `tone_map` transcode path remains a CPU frame pipeline; the non-tone-map transcode
   path uses the hardware policy above.
 
