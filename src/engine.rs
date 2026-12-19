@@ -86,37 +86,6 @@ impl Default for Captions {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct LicenseInfo {
-    pub level_name: String,
-    pub level_number: i64,
-    pub effective_level_number: i64,
-    pub restricted: bool,
-    pub restriction_reason: String,
-    pub restriction_url: String,
-    pub support_plan: String,
-    pub support_expiration_date: String,
-    pub support_covers_this_release: bool,
-    pub support_renewal_url: String,
-}
-
-impl Default for LicenseInfo {
-    fn default() -> Self {
-        Self {
-            level_name: "OpenSight Community".into(),
-            level_number: 1,
-            effective_level_number: 1,
-            restricted: false,
-            restriction_reason: String::new(),
-            restriction_url: String::new(),
-            support_plan: "none".into(),
-            support_expiration_date: String::new(),
-            support_covers_this_release: false,
-            support_renewal_url: String::new(),
-        }
-    }
-}
-
 pub struct Engine {
     document: Option<Document>,
     server_port: Option<u16>,
@@ -127,7 +96,6 @@ pub struct Engine {
     pub loop_trim: bool,
     pub gutters: bool,
     pub captions: Captions,
-    pub license: LicenseInfo,
     pub last_action: Option<String>,
 }
 
@@ -149,7 +117,6 @@ impl Engine {
             loop_trim: false,
             gutters: false,
             captions: Captions::default(),
-            license: LicenseInfo::default(),
             last_action: None,
         }
     }
@@ -290,10 +257,6 @@ impl Engine {
             out.extend(self.start_server(raw_rest));
             return out;
         }
-        if cmd.starts_with("license ") {
-            out.extend(self.license_cmd(&cmd));
-            return out;
-        }
         if cmd.starts_with("captions ") {
             out.extend(self.captions_cmd(&cmd));
             return out;
@@ -343,32 +306,6 @@ impl Engine {
                    "type": "CEA-608", "metadata": {}})
         };
         Some(v.to_string())
-    }
-
-    fn license_cmd(&self, cmd: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        if self.document.is_none() {
-            return out;
-        }
-        if cmd == "license level" {
-            let l = &self.license;
-            out.push(json!({
-                "kind": "license level",
-                "level name": l.level_name, "level number": l.level_number,
-                "effective level number": l.effective_level_number,
-                "restricted": l.restricted, "restriction reason": l.restriction_reason,
-                "restriction url": l.restriction_url, "support plan": l.support_plan,
-                "support expiration date": l.support_expiration_date,
-                "support covers this release": l.support_covers_this_release,
-                "support renewal url": l.support_renewal_url
-            }).to_string());
-        } else if cmd.starts_with("license set") {
-            out.push(Self::error(
-                "license set",
-                "Setting the license level through the Switch Engine API is no longer supported. Switch 6.0 and later must be purchased.",
-            ));
-        }
-        out
     }
 
     fn captions_cmd(&mut self, cmd: &str) -> Vec<String> {

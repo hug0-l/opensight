@@ -44,7 +44,7 @@ pub fn probe_wav(data: &[u8]) -> Result<WavInfo, String> {
     Ok(info)
 }
 
-fn chunk_span(data: &[u8], wanted: &[u8; 4]) -> Option<(usize, usize)> {
+pub(crate) fn chunk_span(data: &[u8], wanted: &[u8; 4]) -> Option<(usize, usize)> {
     let mut i = 12usize;
     while i + 8 <= data.len() {
         let id = &data[i..i + 4];

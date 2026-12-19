@@ -432,7 +432,10 @@ fn custom_provider_can_be_registered_alongside_v1() {
 
     let mut engine = AnalysisEngine::v1();
     engine.register(Box::new(ByteCountProvider));
-    assert_eq!(engine.provider_names(), vec!["container-sanity", "missing-subtitle", "byte-count"]);
+    assert_eq!(
+        engine.provider_names(),
+        vec!["container-sanity", "conflicts", "missing-subtitle", "byte-count"]
+    );
     let findings = engine.run(&AnalysisContext::new("x.bin", b"abc"));
     assert_eq!(ids(&findings), vec!["unrecognised-media", "info"]);
 }
@@ -456,7 +459,7 @@ fn cli_analyze_prints_findings_json() {
     assert_eq!(v["kind"], "analysis");
     assert_eq!(v["finding count"], v["findings"].as_array().unwrap().len());
     let providers: Vec<&str> = v["providers"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
-    assert_eq!(providers, vec!["container-sanity", "missing-subtitle"]);
+    assert_eq!(providers, vec!["container-sanity", "conflicts", "missing-subtitle"]);
     let findings = v["findings"].as_array().unwrap();
     let ok = findings.iter().find(|f| f["id"] == "container-ok").expect("container-ok finding");
     assert_eq!(ok["severity"], "info");

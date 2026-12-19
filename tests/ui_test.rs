@@ -1371,3 +1371,104 @@ fn ui_assets_wire_real_player_scopes_meters_export_and_preferences() {
     }
     assert!(INDEX_HTML.contains("value=\"mp4-h264-aac\"") && INDEX_HTML.contains("value=\"webm-vp9-opus\""));
 }
+
+#[test]
+fn tcp_roundtrip_serves_conflicts_schema_loudness_and_itunes_routes() {
+    // 4 s stereo 16-bit 48 kHz 1 kHz sine, amplitude 0.1 (-20 dBFS sine -> ~ -20 LUFS).
+    let sr = 48_000u32;
+    let frames = (sr as usize) * 4;
+    let mut data = Vec::with_capacity(frames * 4);
+    for n in 0..frames {
+        let v = (0.1 * (2.0 * std::f64::consts::PI * 1000.0 * n as f64 / sr as f64).sin() * 32767.0).round() as i16;
+        data.extend_from_slice(&v.to_le_bytes());
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    let data_len = data.len() as u32;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&sr.to_le_bytes());
+    wav.extend_from_slice(&(sr * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.extend_from_slice(&data);
+    let wav_path = temp_file("tcp_loudness", "wav", &wav);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(Mutex::new(UiState::new()));
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming().take(3) {
+            let mut stream = stream.unwrap();
+            ui::handle_stream(&mut stream, &state);
+        }
+    });
+
+    // 1) GET /api/conflicts/schema
+    let (status, headers, body) = tcp_exchange(
+        addr,
+        b"GET /api/conflicts/schema HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(status, 200);
+    assert!(headers["content-type"].starts_with("application/json"));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["kind"], "conflicts schema");
+    assert_eq!(v["count"], 20);
+    assert_eq!(v["conflicts"].as_array().unwrap().len(), 20);
+
+    // 2) POST /api/loudness
+    let payload = json!({ "path": wav_path.display().to_string() }).to_string();
+    let req = format!(
+        "POST /api/loudness HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let (status, _headers, body) = tcp_exchange(addr, req.as_bytes());
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["kind"], "loudness");
+    let integrated = v["integrated_lufs"].as_f64().unwrap();
+    assert!((integrated - (-20.0)).abs() < 1.0, "integrated {integrated}");
+    assert!((v["momentary_max_lufs"].as_f64().unwrap() - (-20.0)).abs() < 1.0);
+
+    // 3) POST /api/itunes/validate
+    let payload = json!({
+        "package": {
+            "asset_type": "Feature",
+            "provider_name": "Partner Label",
+            "preview_territory": "Worldwide (WW)",
+            "metadata_language": "en-US",
+            "primary_asset_locale": "en-US",
+            "primary_asset_name": "primary.mov",
+            "profile": 8
+        },
+        "media": {
+            "container": "MOV", "video_codec": "ProRes 422 HQ", "width": 1920, "height": 1080,
+            "colorspace": "BT.709", "frame_rate": 23.976, "scan_order": "progressive",
+            "display_aspect_ratio": "16:9",
+            "audio": [{ "channels": ["L", "R"], "sample_rate": 48000, "bit_depth": 24, "codec": "Linear PCM" }]
+        }
+    })
+    .to_string();
+    let req = format!(
+        "POST /api/itunes/validate HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let (status, _headers, body) = tcp_exchange(addr, req.as_bytes());
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["kind"], "itunes validation");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["violation count"], 0);
+    assert_eq!(v["profile"]["name"], "Film (HD)");
+
+    server.join().unwrap();
+    let _ = std::fs::remove_file(&wav_path);
+}

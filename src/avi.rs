@@ -15,6 +15,18 @@ pub struct AviInfo {
     pub video_codec: String,
     /// Audio stream formats in audio-stream order (default when strf is missing).
     pub audio_track_info: Vec<AviAudioInfo>,
+    /// First video stream header (`strh`) sample rate: `dwScale`, `dwRate`, `dwLength`.
+    pub video_scale: u32,
+    pub video_rate: u32,
+    pub video_length: u32,
+    /// Raw `strh.fccHandler` fourcc of the first video stream (non-blank only).
+    pub video_handler: String,
+    /// Raw `strf` BITMAPINFOHEADER `biCompression` fourcc of the first video stream
+    /// (non-blank only).
+    pub video_compression: String,
+    /// `strf` BITMAPINFOHEADER `biWidth` / `|biHeight|` of the first video stream.
+    pub essence_width: u32,
+    pub essence_height: u32,
 }
 
 /// WAVEFORMATEX fields from an AVI audio stream `strf` chunk.
@@ -64,6 +76,7 @@ fn parse_strl(body: &[u8], info: &mut AviInfo) {
     let mut kind = [0u8; 4];
     let mut handler: Vec<u8> = Vec::new();
     let mut strf: &[u8] = &[];
+    let mut strh_chunk: &[u8] = &[];
     let mut i = 0usize;
     while i + 8 <= body.len() {
         let id = &body[i..i + 4];
@@ -75,6 +88,7 @@ fn parse_strl(body: &[u8], info: &mut AviInfo) {
             b"strh" if chunk.len() >= 8 => {
                 kind.copy_from_slice(&chunk[0..4]);
                 handler = chunk[4..8].to_vec();
+                strh_chunk = chunk;
             }
             b"strf" => strf = chunk,
             _ => {}
@@ -83,14 +97,34 @@ fn parse_strl(body: &[u8], info: &mut AviInfo) {
     }
     match &kind {
         b"vids" => {
+            let first = info.video_streams == 0;
             info.video_streams += 1;
-            let mut codec = if handler.len() == 4 && !is_blank(&handler) { fourcc(&handler) } else { String::new() };
+            let handler_codec =
+                if handler.len() == 4 && !is_blank(&handler) { fourcc(&handler) } else { String::new() };
             // BITMAPINFOHEADER: biCompression is a fourcc at offset 16 (0 = BI_RGB).
-            if codec.is_empty() && strf.len() >= 20 && !is_blank(&strf[16..20]) {
-                codec = fourcc(&strf[16..20]);
-            }
+            let compression =
+                if strf.len() >= 20 && !is_blank(&strf[16..20]) { fourcc(&strf[16..20]) } else { String::new() };
+            let codec = if !handler_codec.is_empty() { handler_codec.clone() } else { compression.clone() };
             if info.video_codec.is_empty() && !codec.is_empty() {
                 info.video_codec = codec;
+            }
+            if first {
+                info.video_handler = handler_codec;
+                info.video_compression = compression;
+                if strh_chunk.len() >= 36 {
+                    info.video_scale = le32(strh_chunk, 20).unwrap_or(0);
+                    info.video_rate = le32(strh_chunk, 24).unwrap_or(0);
+                    info.video_length = le32(strh_chunk, 32).unwrap_or(0);
+                }
+                if strf.len() >= 12 {
+                    let w = le32(strf, 4).unwrap_or(0) as i32;
+                    let h = le32(strf, 8).unwrap_or(0) as i32;
+                    let (w, h) = (w.unsigned_abs(), h.unsigned_abs());
+                    if w > 0 && h > 0 {
+                        info.essence_width = w;
+                        info.essence_height = h;
+                    }
+                }
             }
         }
         b"auds" => {

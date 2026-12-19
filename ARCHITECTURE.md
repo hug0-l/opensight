@@ -1,13 +1,21 @@
 # OpenSight architecture (draft)
 
 - `src/engine.rs` — transport-agnostic `Engine::handle_text(&str) -> Vec<String>`: lowercased
-  plain-text matching, JSON replies, state (document/captions/licence/server port).
+  plain-text matching, JSON replies, state (document/captions/server port); no product
+  licensing state or commands in the OSS build.
   `Engine::document_from_bytes` builds a document from already-loaded bytes.
 - `src/inspect.rs` — shared JSON report builders (`inspect_json`, `analysis_report`,
   `hdr_report`) used by both the CLI and the Web GUI API so both stay on one code path.
+- `src/loudness.rs` — ITU-R BS.1770-4 loudness (`analyze_pcm`, `analyze_wav`): 48 kHz
+  K-weighting, 400 ms/75 % blocks, 3 s short-term, -70 LUFS absolute + -10 LU relative gates.
+- `src/itunes.rs` — clean-room iTunes Store Package validator: 9 profiles, 69 documented
+  validation strings, territory catalog, package-field checks, `validate_package`.
+- `src/analysis.rs` — analysis providers (`container-sanity`, `conflicts`, `missing-subtitle`),
+  the 20 documented conflict specs and `conflict_schema_json`.
 - `src/ui.rs` + `ui/` — embedded Web GUI (`index.html`, `app.js`, `style.css` via
   `include_str!`) and a std-only loopback HTTP server: `GET /`, `/ui/app.js`, `/ui/style.css`,
-  `/api/state`; `POST /api/inspect`, `/api/command`, `/api/hdr`. Request bodies are capped,
+  `/api/state`, `/api/conflicts/schema`; `POST /api/inspect`, `/api/command`, `/api/hdr`,
+  `/api/loudness`, `/api/itunes/validate`. Request bodies are capped,
   one thread per connection, `Connection: close`, CSP `default-src 'none'` (self-only assets).
   `/api/state` also carries an `engine` session summary (document video props, track labels,
   captions, stream/loop/gutter flags, server port); `/api/inspect` adds file timestamps.
@@ -17,8 +25,8 @@
   `Scopes`, `Meters`, `Time`, `Export`, plus the Tools/Diagnostics `HDR Calculator` and
   `Engine Console`). Unbuilt controls are visibly disabled/planned; implemented Engine
   session edits (`video crop`, `video size`, `video revert`) live in Inspector ▸ Video ▸ Edit.
-- `src/bin/opensight.rs` — CLI (`inspect`, `analyze`, `uri`, `hdr`, `ffprobe`, `frame`,
-  `engine`, `trim-audio`, `serve`, `ui`).
+- `src/bin/opensight.rs` — CLI (`inspect`, `analyze`, `uri`, `task`, `hdr`, `loudness`,
+  `itunes-validate`, `ffprobe`, `frame`, `transcode`, `engine`, `trim-audio`, `serve`, `ui`).
 - next: `model` (document, tracks), `media` (containers/codecs), `export`; native player UI.
 - Codec policy: native for open formats; patent-encumbered codecs through an optional runtime
   FFmpeg bridge (separate dynamic library / process).

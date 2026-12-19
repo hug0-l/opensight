@@ -1,11 +1,13 @@
 //! SW-03 URL handling: action parsing plus URL -> XML task conversion and dispatch.
 //!
-//! [`parse_uri`] keeps the small CLI action model (`open` / `license` / `unknown`).
+//! [`parse_uri`] keeps the small CLI action model (`open` / `unknown`).
 //! [`to_xml_task`] implements the native-compatible XML task schema:
 //! - `switch://open?...`    -> `<open file="..." .../>`
 //! - `switch://close?...`   -> `<close file="..."/>`
 //! - `switch://server?...`  -> `<server port="..." file="..."/>`
-//! - `switch://license?...` / `switch-license://<payload>` -> `<license serialNumber="..."/>`
+//!
+//! Product licensing is not part of this open-source build: any licence-style URI
+//! (`switch://license...`, `switch-license://...`) is treated as an unknown scheme/verb.
 //!
 //! Query parameter names are lowercased (values are percent-decoded, case preserved),
 //! known schema attributes are emitted in canonical order, and attribute values are
@@ -14,13 +16,11 @@ use crate::Engine;
 use serde_json::{json, Value};
 
 pub const OPEN_PREFIX: &str = "switch://";
-pub const LICENSE_PREFIX: &str = "switch-license://";
 
 /// Parsed action for a command-line / protocol URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UriAction {
     Open { file: String },
-    License,
     Unknown,
 }
 
@@ -28,7 +28,6 @@ impl UriAction {
     pub fn action_name(&self) -> &'static str {
         match self {
             UriAction::Open { .. } => "open",
-            UriAction::License => "license",
             UriAction::Unknown => "unknown",
         }
     }
@@ -37,7 +36,6 @@ impl UriAction {
     pub fn to_json(&self) -> Value {
         match self {
             UriAction::Open { file } => json!({"action": "open", "file": file}),
-            UriAction::License => json!({"action": "license"}),
             UriAction::Unknown => json!({"action": "unknown"}),
         }
     }
@@ -101,9 +99,6 @@ pub fn parse_uri(uri: &str) -> UriAction {
         return UriAction::Unknown;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with(LICENSE_PREFIX) {
-        return UriAction::License;
-    }
     if lower.starts_with(OPEN_PREFIX) {
         return parse_open(&trimmed[OPEN_PREFIX.len()..]);
     }
@@ -215,9 +210,6 @@ fn parse_xml_task(uri: &str) -> Option<XmlTask> {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with(LICENSE_PREFIX) {
-        return parse_license_scheme(&trimmed[LICENSE_PREFIX.len()..]);
-    }
     if !lower.starts_with(OPEN_PREFIX) {
         return None;
     }
@@ -265,35 +257,13 @@ fn parse_xml_task(uri: &str) -> Option<XmlTask> {
                 attributes: vec![("port".to_string(), port), ("file".to_string(), file)],
             })
         }
-        "license" => {
-            // URL keys are lowercased; the task schema attribute is camelCase.
-            let serial = required_value(&pairs, "serialnumber")?;
-            Some(XmlTask {
-                root: "license",
-                attributes: vec![("serialNumber".to_string(), serial)],
-            })
-        }
         _ => None,
     }
 }
 
-fn parse_license_scheme(rest: &str) -> Option<XmlTask> {
-    let (payload_part, query) = rest.split_once('?').map_or((rest, None), |(p, q)| (p, Some(q)));
-    let serial = match query {
-        Some(q) => required_value(&parse_query_pairs(q), "serialnumber")?,
-        None => percent_decode(payload_part),
-    };
-    if serial.is_empty() {
-        return None;
-    }
-    Some(XmlTask {
-        root: "license",
-        attributes: vec![("serialNumber".to_string(), serial)],
-    })
-}
-
-/// Convert a `switch://` or `switch-license://` URL into the SW-03 XML task schema.
-/// Returns `None` for unknown schemes/verbs or invalid/missing required attributes.
+/// Convert a `switch://` URL into the SW-03 XML task schema.
+/// Returns `None` for unknown schemes/verbs (including licence URIs) or
+/// invalid/missing required attributes.
 pub fn to_xml_task(uri: &str) -> Option<String> {
     parse_xml_task(uri).map(|task| task.to_xml())
 }
@@ -302,11 +272,10 @@ pub fn to_xml_task(uri: &str) -> Option<String> {
 /// Engine text commands where they exist:
 /// - `open`    -> opens the document in the engine (`Engine::open_document`);
 /// - `close`   -> `close window`;
-/// - `server`  -> `start server <port> <file>`;
-/// - `license` -> `license set <serialNumber>`.
+/// - `server`  -> `start server <port> <file>`.
 ///
 /// Returns the Engine's JSON reply strings (possibly empty), or an error string
-/// when the URI does not describe a valid task.
+/// when the URI does not describe a valid task (licence URIs are invalid tasks).
 pub fn dispatch_task(engine: &mut Engine, uri: &str) -> Result<Vec<String>, String> {
     let task = parse_xml_task(uri).ok_or_else(|| "unsupported URI or invalid task".to_string())?;
     match task.root {
@@ -326,12 +295,6 @@ pub fn dispatch_task(engine: &mut Engine, uri: &str) -> Result<Vec<String>, Stri
                 .attr("file")
                 .ok_or_else(|| "missing file attribute".to_string())?;
             Ok(engine.handle_text(&format!("start server {port} {file}")))
-        }
-        "license" => {
-            let serial = task
-                .attr("serialNumber")
-                .ok_or_else(|| "missing serialNumber attribute".to_string())?;
-            Ok(engine.handle_text(&format!("license set {serial}")))
         }
         _ => Err("unsupported".to_string()),
     }
@@ -370,10 +333,12 @@ mod tests {
     }
 
     #[test]
-    fn license_and_unknown_uris() {
-        assert_eq!(parse_uri("switch-license://activate"), UriAction::License);
-        assert_eq!(dispatch("SWITCH-LICENSE://anything?x=1"), UriAction::License);
+    fn retired_license_and_unknown_uris_are_unknown() {
+        // OSS build: licence URIs are no longer recognised and fail harmlessly.
         for bad in [
+            "switch-license://activate",
+            "SWITCH-LICENSE://anything?x=1",
+            "switch://license?serialNumber=ABC-123",
             "",
             "   ",
             "https://example.com/open?file=x",
@@ -396,15 +361,13 @@ mod tests {
             UriAction::Open { file: "C:\\a b.mp4".into() }.to_json(),
             json!({"action": "open", "file": "C:\\a b.mp4"})
         );
-        assert_eq!(UriAction::License.to_json(), json!({"action": "license"}));
         assert_eq!(UriAction::Unknown.to_json(), json!({"action": "unknown"}));
         assert_eq!(UriAction::Open { file: String::new() }.action_name(), "open");
-        assert_eq!(UriAction::License.action_name(), "license");
         assert_eq!(UriAction::Unknown.action_name(), "unknown");
     }
 
     #[test]
-    fn xml_task_open_close_server_license() {
+    fn xml_task_open_close_server() {
         assert_eq!(
             to_xml_task("switch://open?file=C%3A%5CMedia%5Cclip%201.mp4").as_deref(),
             Some(r#"<open file="C:\Media\clip 1.mp4"/>"#)
@@ -421,14 +384,9 @@ mod tests {
             to_xml_task("switch://server?file=C%3A%5Cmedia%5Cclip.mp4&port=8765").as_deref(),
             Some(r#"<server port="8765" file="C:\media\clip.mp4"/>"#)
         );
-        assert_eq!(
-            to_xml_task("switch-license://activate").as_deref(),
-            Some(r#"<license serialNumber="activate"/>"#)
-        );
-        assert_eq!(
-            to_xml_task("switch://license?serialNumber=ABC-123").as_deref(),
-            Some(r#"<license serialNumber="ABC-123"/>"#)
-        );
+        // No licensing task remains in the OSS build.
+        assert_eq!(to_xml_task("switch-license://activate"), None);
+        assert_eq!(to_xml_task("switch://license?serialNumber=ABC-123"), None);
     }
 
     #[test]
@@ -446,14 +404,8 @@ mod tests {
             to_xml_task("  SWITCH://Open/extra?file=a.mp4  ").as_deref(),
             Some(r#"<open file="a.mp4"/>"#)
         );
-        assert_eq!(
-            to_xml_task("SWITCH-LICENSE://Ser%20123").as_deref(),
-            Some(r#"<license serialNumber="Ser 123"/>"#)
-        );
-        assert_eq!(
-            to_xml_task("switch-license://ignored?serialNumber=Q%26R").as_deref(),
-            Some(r#"<license serialNumber="Q&amp;R"/>"#)
-        );
+        assert_eq!(to_xml_task("SWITCH-LICENSE://Ser%20123"), None);
+        assert_eq!(to_xml_task("switch-license://ignored?serialNumber=Q%26R"), None);
     }
 
     #[test]
@@ -487,8 +439,8 @@ mod tests {
     #[test]
     fn dispatch_task_maps_to_engine() {
         let mut eng = Engine::new();
-        // license without a document is silent in the Engine
-        assert_eq!(dispatch_task(&mut eng, "switch-license://activate"), Ok(Vec::new()));
+        // Licence URIs are invalid tasks in the OSS build.
+        assert!(dispatch_task(&mut eng, "switch-license://activate").is_err());
 
         assert_eq!(
             dispatch_task(&mut eng, "switch://open?file=C%3A%5Cmedia%5Cclip.mp4"),
@@ -496,12 +448,9 @@ mod tests {
         );
         assert_eq!(eng.document().map(|d| d.path.as_str()), Some("C:\\media\\clip.mp4"));
 
-        // with a document open the Engine's deprecated `license set` reply is returned
-        let replies = dispatch_task(&mut eng, "switch-license://activate").unwrap();
-        assert_eq!(replies.len(), 1);
-        let v: Value = serde_json::from_str(&replies[0]).unwrap();
-        assert_eq!(v["kind"], "error");
-        assert_eq!(v["command"], "license set");
+        // Still invalid once a document is open.
+        assert!(dispatch_task(&mut eng, "switch-license://activate").is_err());
+        assert!(dispatch_task(&mut eng, "switch://license?serialNumber=ABC").is_err());
 
         // server task maps to `start server <port> <file>`
         assert_eq!(

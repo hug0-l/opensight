@@ -17,6 +17,10 @@
 //! * `GET /api/frame?path=...&t=<secs>` — extract one PNG frame via FFmpeg (422 when
 //!   FFmpeg is unavailable or fails).
 //! * `POST /api/transcode` `{"input","output","args"?}` — run the optional FFmpeg bridge.
+//! * `POST /api/loudness` `{"path": "..."}` — ITU-R BS.1770-4 loudness report for a WAV file.
+//! * `POST /api/itunes/validate` `{"package": {...}, "media"?: {...}}` — iTunes Store
+//!   Package metadata/profile validation report.
+//! * `GET /api/conflicts/schema` — the 20 documented container-vs-essence conflict IDs.
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -311,6 +315,18 @@ impl UiState {
                 "POST" => Self::api_transcode(&req.body),
                 _ => method_not_allowed("POST"),
             },
+            "/api/loudness" => match method.as_str() {
+                "POST" => Self::api_loudness(&req.body),
+                _ => method_not_allowed("POST"),
+            },
+            "/api/itunes/validate" => match method.as_str() {
+                "POST" => Self::api_itunes_validate(&req.body),
+                _ => method_not_allowed("POST"),
+            },
+            "/api/conflicts/schema" => match method.as_str() {
+                "GET" => Response::json(200, crate::analysis::conflict_schema_json()),
+                _ => method_not_allowed("GET"),
+            },
             "/api/media" => match method.as_str() {
                 "GET" => Self::api_media(query, req.header("range")),
                 _ => method_not_allowed("GET"),
@@ -517,6 +533,45 @@ impl UiState {
                 .map_err(|e| ApiError::new(422, e))?;
             let size = std::fs::metadata(output).ok().map(|m| m.len());
             Ok(json!({"kind": "transcoded", "input": input, "output": output, "args": args, "size": size}))
+        })();
+        api_result(result)
+    }
+
+    /// `POST /api/loudness` `{"path": "..."}` — decode a PCM WAV file and return its
+    /// ITU-R BS.1770-4 loudness report (integrated, momentary max, short-term max).
+    fn api_loudness(body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            let path = v
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::bad_request("missing or non-string \"path\""))?;
+            let path = path.trim();
+            if path.is_empty() {
+                return Err(ApiError::bad_request("path must not be empty"));
+            }
+            if path.contains('\0') {
+                return Err(ApiError::bad_request("path must not contain NUL bytes"));
+            }
+            let bytes = std::fs::read(path)
+                .map_err(|e| ApiError::new(404, format!("cannot read {path}: {e}")))?;
+            let report = crate::loudness::analyze_wav(&bytes)
+                .map_err(|e| ApiError::new(422, format!("{e} ({path})")))?;
+            let mut out = report.to_json();
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("path".into(), json!(path));
+            }
+            Ok(out)
+        })();
+        api_result(result)
+    }
+
+    /// `POST /api/itunes/validate` — validate a package object (and optional media
+    /// summary) against the clean-room iTunes Store Package profiles/rules.
+    fn api_itunes_validate(body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            crate::itunes::validation_report(&v).map_err(ApiError::bad_request)
         })();
         api_result(result)
     }

@@ -28,8 +28,9 @@ fn inspect_without_document() {
     assert_eq!(v[0]["kind"], "error");
     assert_eq!(v[0]["command"], "inspect audio 0");
     assert_eq!(v[0]["message"], "No document is open.");
-    // licence handler is silent without a document
+    // OSS build: licence commands are unknown and produce no replies.
     assert!(r(&mut e, "license level").is_empty());
+    assert!(r(&mut e, "license set 5").is_empty());
 }
 
 #[test]
@@ -82,17 +83,36 @@ fn inspect_container_video_and_tracks() {
 }
 
 #[test]
-fn license_level_and_set_error() {
+fn license_commands_and_state_are_removed() {
     let mut e = Engine::new();
+    // Without a document, every licence-looking command is an unknown command (no reply).
+    for cmd in ["license", "license level", "license set 5", "license status"] {
+        assert!(r(&mut e, cmd).is_empty(), "without document: {cmd}");
+    }
     let _ = r(&mut e, "start server 3001 C:/m/x.mp4");
-    let l = &r(&mut e, "license level")[0];
-    assert_eq!(l["kind"], "license level");
-    assert!(l.get("effective level number").is_some());
-    assert!(l.get("support covers this release").is_some());
-    let l = &r(&mut e, "license set 5")[0];
-    assert_eq!(l["kind"], "error");
-    assert_eq!(l["command"], "license set");
-    assert!(l["message"].as_str().unwrap().contains("no longer supported"));
+    // With a document open the commands still receive no licence reply of any kind.
+    for cmd in ["license level", "LICENSE LEVEL", "license set 5", "license set", "license"] {
+        let replies = r(&mut e, cmd);
+        assert!(replies.is_empty(), "with document, {cmd:?} returned {replies:?}");
+    }
+    // Inspect replies carry no licensing state. The protocol's constant
+    // "license required": false schema key is retained and is never a licensing gate.
+    let c = &r(&mut e, "inspect container")[0];
+    assert_eq!(c["kind"], "container properties");
+    assert_eq!(c["license required"], false);
+    for k in [
+        "level name", "level number", "effective level number", "restricted",
+        "restriction reason", "restriction url", "support plan", "support expiration date",
+        "support covers this release", "support renewal url",
+    ] {
+        assert!(c.get(k).is_none(), "unexpected licensing key {k} on container properties");
+    }
+    let v = &r(&mut e, "inspect video")[0];
+    assert_eq!(v["kind"], "video properties");
+    assert_eq!(v["license required"], false);
+    for k in ["level name", "level number", "support plan", "support renewal url"] {
+        assert!(v.get(k).is_none(), "unexpected licensing key {k} on video properties");
+    }
 }
 
 #[test]

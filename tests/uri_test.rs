@@ -28,11 +28,20 @@ fn parse_open_uri_variants() {
 }
 
 #[test]
-fn parse_license_uri() {
-    assert_eq!(parse_uri("switch-license://activate"), UriAction::License);
-    assert_eq!(dispatch("switch-license://"), UriAction::License);
-    assert_eq!(parse_uri("switch-license://help?topic=activation"), UriAction::License);
-    assert_eq!(parse_uri("SWITCH-LICENSE://anything"), UriAction::License);
+fn retired_license_uris_are_unknown() {
+    // OSS build: product licensing is removed, so licence URIs parse as unknown.
+    for uri in [
+        "switch-license://activate",
+        "switch-license://",
+        "switch-license://help?topic=activation",
+        "SWITCH-LICENSE://anything",
+        "switch://license?serialNumber=ABC-123",
+        "switch://license",
+    ] {
+        assert_eq!(parse_uri(uri), UriAction::Unknown, "input: {uri:?}");
+        assert_eq!(dispatch(uri), UriAction::Unknown, "input: {uri:?}");
+        assert_eq!(to_xml_task(uri), None, "input: {uri:?}");
+    }
 }
 
 #[test]
@@ -47,6 +56,8 @@ fn parse_unknown_uris_fail_harmlessly() {
         "switch://open?other=1",
         "switch://opencount?file=x",
         "switch-license:activate",
+        "switch-license://activate",
+        "switch://license?serialNumber=ABC",
         "not a uri",
     ] {
         assert_eq!(parse_uri(bad), UriAction::Unknown, "input: {bad:?}");
@@ -77,8 +88,9 @@ fn cli_uri_prints_action_json() {
     assert_eq!(open["file"], "C:\\Media\\clip 1.mp4");
 
     let license = run_uri("switch-license://activate");
-    assert_eq!(license["action"], "license");
+    assert_eq!(license["action"], "unknown");
     assert!(license.get("file").is_none());
+    assert!(license.get("xml").is_none());
 
     let unknown = run_uri("https://example.com/whatever");
     assert_eq!(unknown["action"], "unknown");
@@ -110,10 +122,8 @@ fn xml_task_schema_round_trip() {
         to_xml_task("switch://server?port=8765&file=C%3A%5Cx.mp4").as_deref(),
         Some(r#"<server port="8765" file="C:\x.mp4"/>"#)
     );
-    assert_eq!(
-        to_xml_task("switch-license://serial-42").as_deref(),
-        Some(r#"<license serialNumber="serial-42"/>"#)
-    );
+    assert_eq!(to_xml_task("switch-license://serial-42"), None);
+    assert_eq!(to_xml_task("switch://license?serialNumber=serial-42"), None);
     assert_eq!(
         to_xml_task("switch://open?file=a%26b%3Cc%3Ed%22e.mp4").as_deref(),
         Some(r#"<open file="a&amp;b&lt;c&gt;d&quot;e.mp4"/>"#)
@@ -126,6 +136,9 @@ fn xml_task_schema_round_trip() {
         "switch://server?port=x&file=y",
         "switch://server?port=8765",
         "switch-license://",
+        "switch-license://serial-42",
+        "switch://license",
+        "switch://license?serialNumber=ABC",
     ] {
         assert_eq!(to_xml_task(bad), None, "input: {bad:?}");
     }
@@ -146,11 +159,9 @@ fn dispatch_task_maps_tasks_onto_engine_commands() {
     );
     assert_eq!(eng.server_port(), Some(8765));
 
-    let replies = dispatch_task(&mut eng, "switch-license://serial-42").unwrap();
-    assert_eq!(replies.len(), 1);
-    let reply: Value = serde_json::from_str(&replies[0]).unwrap();
-    assert_eq!(reply["kind"], "error");
-    assert_eq!(reply["command"], "license set");
+    // With a document open, licence URIs are still rejected as invalid tasks.
+    assert!(dispatch_task(&mut eng, "switch-license://serial-42").is_err());
+    assert!(dispatch_task(&mut eng, "switch://license?serialNumber=serial-42").is_err());
 
     assert_eq!(
         dispatch_task(&mut eng, "switch://close?file=clip.mp4"),

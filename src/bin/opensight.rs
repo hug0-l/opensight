@@ -4,7 +4,7 @@ use std::net::TcpListener;
 use std::process::ExitCode;
 
 use opensight_engine::engine::VERSION;
-use opensight_engine::{ffmpeg, inspect, ui, uri, wav, ws, Engine};
+use opensight_engine::{ffmpeg, inspect, itunes, loudness, ui, uri, wav, ws, Engine};
 use serde_json::json;
 
 fn cmd_inspect(path: &str) -> ExitCode {
@@ -62,6 +62,57 @@ fn cmd_task(uri: &str) -> ExitCode {
         Ok(replies) => {
             let out = json!({ "xml": xml, "replies": replies });
             println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("opensight: {e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn cmd_loudness(path: &str) -> ExitCode {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("opensight: cannot read {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match loudness::analyze_wav(&bytes) {
+        Ok(report) => {
+            let mut out = report.to_json();
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("path".into(), json!(path));
+            }
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("opensight: {e} ({path})");
+            ExitCode::from(3)
+        }
+    }
+}
+
+fn cmd_itunes_validate(path: &str) -> ExitCode {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("opensight: cannot read {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let doc: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("opensight: invalid JSON in {path}: {e}");
+            return ExitCode::from(3);
+        }
+    };
+    match itunes::validation_report(&doc) {
+        Ok(report) => {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -242,9 +293,11 @@ fn usage() {
     eprintln!("usage:");
     eprintln!("  opensight inspect <file>                 probe MP4/MOV, WAV or MPEG-TS as JSON");
     eprintln!("  opensight analyze <file>                 run analysis providers and print findings JSON");
-    eprintln!("  opensight uri <uri>                      parse switch:// / switch-license:// URI as JSON (with task xml)");
+    eprintln!("  opensight uri <uri>                      parse switch:// URI as JSON (with task xml)");
     eprintln!("  opensight task <uri>                     convert URI to XML task and dispatch onto a fresh Engine as JSON");
     eprintln!("  opensight hdr <pq|hlg> <r> <g> <b>       tone-map encoded RGB (0..1) to SDR BT.709 as JSON");
+    eprintln!("  opensight loudness <file.wav>            ITU-R BS.1770-4 loudness report for a PCM WAV as JSON");
+    eprintln!("  opensight itunes-validate <json-file>    validate an iTunes Store Package JSON (package + optional media) as JSON");
     eprintln!("  opensight ffprobe <file>                 ffprobe JSON bridge (optional FFmpeg install)");
     eprintln!("  opensight frame <in> <out.png> [at_secs] extract one frame via the FFmpeg bridge");
     eprintln!("  opensight transcode <in> <out> [ffmpeg args...] convert/remux via the FFmpeg bridge");
@@ -293,6 +346,20 @@ fn main() -> ExitCode {
         Some("hdr") => match (args.get(1), args.get(2), args.get(3), args.get(4)) {
             (Some(m), Some(r), Some(g), Some(b)) => cmd_hdr(m, r, g, b),
             _ => {
+                usage();
+                ExitCode::from(64)
+            }
+        },
+        Some("loudness") => match args.get(1) {
+            Some(p) => cmd_loudness(p),
+            None => {
+                usage();
+                ExitCode::from(64)
+            }
+        },
+        Some("itunes-validate") => match args.get(1) {
+            Some(p) => cmd_itunes_validate(p),
+            None => {
                 usage();
                 ExitCode::from(64)
             }

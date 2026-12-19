@@ -20,6 +20,14 @@ pub struct Mp4Info {
     pub video_colour: Vec<ColourInfo>,
     /// Audio sample-entry details per audio track, aligned with `audio_codecs`.
     pub audio_track_info: Vec<AudioTrackInfo>,
+    /// Container-declared display size of the first video track (`tkhd` width/height,
+    /// 16.16 fixed point rounded), when non-zero.
+    pub display_width: Option<u32>,
+    pub display_height: Option<u32>,
+    /// Essence-declared size of the first video track's sample entry
+    /// (VisualSampleEntry width/height), when non-zero.
+    pub video_width: Option<u32>,
+    pub video_height: Option<u32>,
 }
 
 /// Parsed `colr` box attached to a video track.
@@ -280,6 +288,25 @@ struct TrackSummary {
     subtitle_codecs: Vec<String>,
     video_colour: Vec<ColourInfo>,
     audio_track_info: Vec<AudioTrackInfo>,
+    display_width: Option<u32>,
+    display_height: Option<u32>,
+    video_width: Option<u32>,
+    video_height: Option<u32>,
+}
+
+/// Read `tkhd` width/height (16.16 fixed point, rounded). Version 0 puts them at
+/// body offset 76, version 1 at 88; zero dimensions yield `None`.
+fn parse_tkhd_dims(body: &[u8]) -> Option<(u32, u32)> {
+    let version = *body.first()?;
+    let off = if version == 1 { 88 } else { 76 };
+    if body.len() < off + 8 {
+        return None;
+    }
+    let w = be32(body, off)?;
+    let h = be32(body, off + 4)?;
+    let w = w.saturating_add(0x8000) >> 16;
+    let h = h.saturating_add(0x8000) >> 16;
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 fn track_info(moov: &[u8]) -> Result<TrackSummary, String> {
@@ -292,11 +319,17 @@ fn track_info(moov: &[u8]) -> Result<TrackSummary, String> {
         let mut codec = String::new();
         let mut sample_body: Option<Vec<u8>> = None;
         let mut colour: Option<ColourInfo> = None;
-        for (t2, mdia) in boxes(trak)? {
+        let mut tkhd_dims: Option<(u32, u32)> = None;
+        let mut visual_dims: Option<(u32, u32)> = None;
+        for (t2, trak_body) in boxes(trak)? {
+            if t2 == "tkhd" {
+                tkhd_dims = parse_tkhd_dims(trak_body);
+                continue;
+            }
             if t2 != "mdia" {
                 continue;
             }
-            for (t3, mdia_body) in boxes(mdia)? {
+            for (t3, mdia_body) in boxes(trak_body)? {
                 if t3 == "hdlr" && mdia_body.len() >= 12 {
                     handler = fourcc(&mdia_body[8..12]);
                 } else if t3 == "minf" {
@@ -306,6 +339,10 @@ fn track_info(moov: &[u8]) -> Result<TrackSummary, String> {
                                 codec = entry.format.clone();
                                 if handler == "vide" {
                                     colour = visual_colour(entry.body);
+                                    visual_dims = match (be16(entry.body, 24), be16(entry.body, 26)) {
+                                        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
+                                        _ => None,
+                                    };
                                 } else {
                                     sample_body = Some(entry.body.to_vec());
                                 }
@@ -318,6 +355,16 @@ fn track_info(moov: &[u8]) -> Result<TrackSummary, String> {
         match handler.as_str() {
             "vide" => {
                 summary.video_tracks += 1;
+                if summary.video_tracks == 1 {
+                    if let Some((w, h)) = tkhd_dims {
+                        summary.display_width = Some(w);
+                        summary.display_height = Some(h);
+                    }
+                    if let Some((w, h)) = visual_dims {
+                        summary.video_width = Some(w);
+                        summary.video_height = Some(h);
+                    }
+                }
                 summary.video_codecs.push(codec);
                 summary.video_colour.push(colour.unwrap_or_default());
             }
@@ -394,5 +441,9 @@ pub fn probe_mp4(data: &[u8]) -> Result<Mp4Info, String> {
     info.subtitle_codecs = summary.subtitle_codecs;
     info.video_colour = summary.video_colour;
     info.audio_track_info = summary.audio_track_info;
+    info.display_width = summary.display_width;
+    info.display_height = summary.display_height;
+    info.video_width = summary.video_width;
+    info.video_height = summary.video_height;
     Ok(info)
 }

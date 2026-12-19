@@ -98,6 +98,18 @@ impl MediaProbe {
             MediaProbe::Image(_) => None,
         }
     }
+
+    /// Number of audio streams declared by the container, when known. Images: `None`.
+    pub fn audio_count(&self) -> Option<usize> {
+        match self {
+            MediaProbe::IsoBmff(i) => Some(i.audio_tracks),
+            MediaProbe::Wav(_) => Some(1),
+            MediaProbe::MpegTs(t) => Some(t.audio_streams),
+            MediaProbe::Avi(a) => Some(a.audio_streams),
+            MediaProbe::Ebml(e) => Some(e.audio_tracks),
+            MediaProbe::Image(_) => None,
+        }
+    }
 }
 
 /// Try the existing format probes in the same order as the CLI inspector.
@@ -171,10 +183,11 @@ impl AnalysisEngine {
         Self { providers: Vec::new() }
     }
 
-    /// The v1 provider set: container sanity + missing-subtitle.
+    /// The v1 provider set: container sanity + conflict detectors + missing-subtitle.
     pub fn v1() -> Self {
         let mut engine = Self::empty();
         engine.register(Box::new(ContainerSanityProvider));
+        engine.register(Box::new(ConflictProvider));
         engine.register(Box::new(MissingSubtitleProvider));
         engine
     }
@@ -375,6 +388,428 @@ impl AnalysisProvider for MissingSubtitleProvider {
     }
 }
 
+// ---------------------------------------------------------------------------
+// SW-04 container-vs-essence conflict detectors
+// ---------------------------------------------------------------------------
+
+/// One of the 20 documented `…Conflict` identifiers (evidence §4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConflictSpec {
+    /// Conflict identifier exactly as named by the executable (`…Conflict`).
+    pub id: &'static str,
+    /// True when `inspector.xml` surfaces this conflict inline (14 of 20); the six
+    /// others exist only in the executable.
+    pub inline: bool,
+    /// Description template (or documented fragment) from `Switch.exe`.
+    pub template: &'static str,
+    /// `literal` = full sentence documented; `fragment` = shared template family whose
+    /// exact full wording was not extracted; `inferred` = mapping inferred from a
+    /// shared template family.
+    pub template_status: &'static str,
+    /// `Switch.exe` string offset listed in the evidence (0 = not listed).
+    pub evidence_offset: u32,
+    /// Compared property label (derived).
+    pub property: &'static str,
+}
+
+impl ConflictSpec {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "inline": self.inline,
+            "template": self.template,
+            "template_status": self.template_status,
+            "evidence_offset": self.evidence_offset,
+            "property": self.property,
+        })
+    }
+}
+
+/// The shared duration/ratio template fragment at `Switch.exe` 7473312.
+const TEMPLATE_RATIO_FAMILY: &str = "…the %s is %d:%d, but the essence says it is %ld:%ld.";
+/// The shared `%s is %s` template fragment at `Switch.exe` 7479312.
+const TEMPLATE_SHARED_IS: &str = "%s is %s";
+/// The documented frame-rate template at `Switch.exe` 7473808.
+const TEMPLATE_FRAME_RATE: &str =
+    "Conflict detected. The container says the frame rate is %d:%d, but the essence says it is %d:%d.";
+
+/// The 20 documented conflict identifiers in evidence order (§4.3).
+pub const CONFLICTS: [ConflictSpec; 20] = [
+    ConflictSpec {
+        id: "VideoSizeConflict",
+        inline: false,
+        template: "Conflict detected. The container says the dimensions are %dx%d, but the essence says the dimensions are %dx%d.",
+        template_status: "literal",
+        evidence_offset: 7473456,
+        property: "dimensions",
+    },
+    ConflictSpec {
+        id: "DurationConflict",
+        inline: true,
+        template: TEMPLATE_RATIO_FAMILY,
+        template_status: "fragment",
+        evidence_offset: 7473312,
+        property: "duration",
+    },
+    ConflictSpec {
+        id: "FrameCountConflict",
+        inline: false,
+        template: TEMPLATE_RATIO_FAMILY,
+        template_status: "inferred",
+        evidence_offset: 7473312,
+        property: "frame count",
+    },
+    ConflictSpec {
+        id: "TimeScaleConflict",
+        inline: false,
+        template: "Conflict detected. The container says the time scale is %lld, but the essence says it is %lld.",
+        template_status: "literal",
+        evidence_offset: 7474064,
+        property: "time scale",
+    },
+    ConflictSpec {
+        id: "FormatConflict",
+        inline: false,
+        template: TEMPLATE_SHARED_IS,
+        template_status: "inferred",
+        evidence_offset: 7479312,
+        property: "format",
+    },
+    ConflictSpec {
+        id: "BitRateConflict",
+        inline: true,
+        template: TEMPLATE_SHARED_IS,
+        template_status: "inferred",
+        evidence_offset: 7479312,
+        property: "bit rate",
+    },
+    ConflictSpec {
+        id: "BitDepthConflict",
+        inline: true,
+        template: TEMPLATE_SHARED_IS,
+        template_status: "inferred",
+        evidence_offset: 7479312,
+        property: "bit depth",
+    },
+    ConflictSpec {
+        id: "SubsamplingConflict",
+        inline: true,
+        template: TEMPLATE_SHARED_IS,
+        template_status: "inferred",
+        evidence_offset: 7479312,
+        property: "subsampling",
+    },
+    ConflictSpec {
+        id: "ColorSpaceConflict",
+        inline: true,
+        template: TEMPLATE_SHARED_IS,
+        template_status: "inferred",
+        evidence_offset: 7479312,
+        property: "color space",
+    },
+    ConflictSpec {
+        id: "ColorPrimariesConflict",
+        inline: true,
+        template: TEMPLATE_SHARED_IS,
+        template_status: "inferred",
+        evidence_offset: 7479312,
+        property: "color primaries",
+    },
+    ConflictSpec {
+        id: "ColorMatrixCoefficientsConflict",
+        inline: true,
+        template: TEMPLATE_SHARED_IS,
+        template_status: "inferred",
+        evidence_offset: 7479312,
+        property: "color matrix coefficients",
+    },
+    ConflictSpec {
+        id: "ColorTransferCharacteristicsConflict",
+        inline: true,
+        template: TEMPLATE_SHARED_IS,
+        template_status: "inferred",
+        evidence_offset: 7479312,
+        property: "color transfer characteristics",
+    },
+    ConflictSpec {
+        id: "RangeConflict",
+        inline: true,
+        template: TEMPLATE_SHARED_IS,
+        template_status: "inferred",
+        evidence_offset: 7479312,
+        property: "range",
+    },
+    ConflictSpec {
+        id: "AlphaChannelConflict",
+        inline: true,
+        template: TEMPLATE_SHARED_IS,
+        template_status: "inferred",
+        evidence_offset: 7479312,
+        property: "alpha channel",
+    },
+    ConflictSpec {
+        id: "LanguageConflict",
+        inline: true,
+        template: "Conflict detected. The container says the language is %s, but the essence says it is %s.",
+        template_status: "literal",
+        evidence_offset: 7473968,
+        property: "language",
+    },
+    ConflictSpec {
+        id: "FrameRateAndFieldOrderConflict",
+        inline: true,
+        template: TEMPLATE_FRAME_RATE,
+        template_status: "literal",
+        evidence_offset: 7473808,
+        property: "frame rate and field order",
+    },
+    ConflictSpec {
+        id: "FramerateConflict",
+        inline: false,
+        template: TEMPLATE_FRAME_RATE,
+        template_status: "inferred",
+        evidence_offset: 7473808,
+        property: "frame rate",
+    },
+    ConflictSpec {
+        id: "FieldOrderConflict",
+        inline: false,
+        template: "shared %s is %s / frame-rate template family",
+        template_status: "inferred",
+        evidence_offset: 0,
+        property: "field order",
+    },
+    ConflictSpec {
+        id: "PixelAspectRatioConflict",
+        inline: true,
+        template: TEMPLATE_SHARED_IS,
+        template_status: "inferred",
+        evidence_offset: 7479312,
+        property: "pixel aspect ratio",
+    },
+    ConflictSpec {
+        id: "CleanApertureConflict",
+        inline: true,
+        template: "Conflict detected. The container says the clean aperture is L:%d,T:%d,R:%d,B:%d, but the essence says it is L:%d,T:%d,R:%d,B:%d.",
+        template_status: "literal",
+        evidence_offset: 7473664,
+        property: "clean aperture",
+    },
+];
+
+/// Look up one of the 20 documented conflict specs by id.
+pub fn conflict_spec(id: &str) -> Option<&'static ConflictSpec> {
+    CONFLICTS.iter().find(|c| c.id == id)
+}
+
+/// `GET /api/conflicts/schema` payload: the 20 documented conflict IDs with
+/// inspector-inline flag, documented template/draft status and offset, plus honest
+/// notes on what is derived or still unknown.
+pub fn conflict_schema_json() -> Value {
+    json!({
+        "kind": "conflicts schema",
+        "source": "cleanroom-spec/evidence/switch-export-analysis-gaps.md §4.3 (SW-04)",
+        "count": CONFLICTS.len(),
+        "inline_count": CONFLICTS.iter().filter(|c| c.inline).count(),
+        "executable_only": CONFLICTS.iter().filter(|c| !c.inline).map(|c| c.id).collect::<Vec<_>>(),
+        "conflicts": CONFLICTS.iter().map(|c| c.to_json()).collect::<Vec<_>>(),
+        "implemented_checks": [
+            {"id": "VideoSizeConflict", "source": "ISO-BMFF tkhd display size vs visual sample entry; AVI avih vs BITMAPINFOHEADER"},
+            {"id": "FormatConflict", "source": "AVI strh fccHandler vs strf biCompression"},
+            {"id": "FrameRateAndFieldOrderConflict", "source": "AVI avih microseconds-per-frame vs strh dwRate/dwScale"},
+            {"id": "FrameCountConflict", "source": "AVI avih total frames vs strh dwLength"},
+            {"id": "DurationConflict", "source": "AVI container duration vs strh-derived duration"},
+            {"id": "ColorPrimariesConflict", "source": "ISO-BMFF colr code unspecified/reserved/unknown"},
+            {"id": "ColorTransferCharacteristicsConflict", "source": "ISO-BMFF colr code unspecified/reserved/unknown"},
+            {"id": "ColorMatrixCoefficientsConflict", "source": "ISO-BMFF colr code unspecified/reserved/unknown"},
+            {"id": "missing-audio", "source": "declared audio tracks vs probe audio count (not one of the 20 documented IDs)"},
+            {"id": "missing-subtitle", "source": "declared/expected subtitles vs probe count (existing provider, not a documented ID)"}
+        ],
+        "notes": [
+            "The executable names 20 .Conflict identifiers; inspector.xml surfaces 14 inline and six exist only in the binary.",
+            "Five full description templates are literal in the evidence (VideoSize, TimeScale, Language, FrameRateAndFieldOrder, CleanAperture); DurationConflict is documented only as the shared duration/ratio fragment and the remaining properties map to the shared '%s is %s' fragment family. Wording used for those findings is derived from the documented 'container says X, essence says Y' description.",
+            "The payload carries no tolerance, unit, comparison rule or per-container table (evidence gap 18); the concrete checks are clean-room heuristics over what the native probes parse.",
+            "No probe input exists yet for TimeScale, BitRate, BitDepth, Subsampling, ColorSpace (opaque ICC profiles), ColorPrimaries/Matrix/Transfer against a real essence value, Range, AlphaChannel, Language, Framerate, FieldOrder, PixelAspectRatio, CleanAperture; those specs are listed but emit no findings.",
+            "No literal missing-subtitle or timecode-discontinuity detector was found in the payload (evidence gap 17); those findings are OpenSight's own and are not among the 20 IDs."
+        ]
+    })
+}
+
+fn conflict_finding(out: &mut Vec<Finding>, id: &str, message: String) {
+    // Every documented conflict detector is a warning-row detector (yellow warning icon).
+    debug_assert!(conflict_spec(id).is_some(), "unknown conflict id {id}");
+    out.push(Finding::warning(id, message));
+}
+
+/// ISO-BMFF: container `tkhd` display size vs visual sample-entry size, and colour
+/// codes that the container itself marks unspecified/reserved/unknown.
+fn iso_bmff_conflicts(info: &mp4::Mp4Info, out: &mut Vec<Finding>) {
+    if let (Some(dw), Some(dh), Some(vw), Some(vh)) =
+        (info.display_width, info.display_height, info.video_width, info.video_height)
+    {
+        if dw != vw || dh != vh {
+            conflict_finding(
+                out,
+                "VideoSizeConflict",
+                format!(
+                    "Conflict detected. The container says the dimensions are {dw}x{dh}, but the essence says the dimensions are {vw}x{vh}."
+                ),
+            );
+        }
+    }
+    for colour in &info.video_colour {
+        if !matches!(colour.colour_type.as_str(), "nclx" | "nclc") {
+            continue;
+        }
+        if let Some(p) = colour.primaries {
+            let name = mp4::colour_primaries_name(p);
+            let unknown = matches!(p, 0 | 2 | 3) || p > 22 || matches!(name, "Reserved" | "Unknown");
+            if unknown {
+                conflict_finding(
+                    out,
+                    "ColorPrimariesConflict",
+                    format!(
+                        "Conflict detected. The container says the color primaries is {name} ({p}), but the essence colour metadata is unknown."
+                    ),
+                );
+            }
+        }
+        if let Some(t) = colour.transfer {
+            let name = mp4::transfer_characteristics_name(t);
+            let unknown = matches!(t, 0 | 2 | 3) || t > 18 || matches!(name, "Reserved" | "Unknown");
+            if unknown {
+                conflict_finding(
+                    out,
+                    "ColorTransferCharacteristicsConflict",
+                    format!(
+                        "Conflict detected. The container says the color transfer characteristics is {name} ({t}), but the essence colour metadata is unknown."
+                    ),
+                );
+            }
+        }
+        if let Some(m) = colour.matrix {
+            let name = mp4::matrix_coefficients_name(m);
+            let unknown = matches!(m, 2 | 3) || m > 14 || matches!(name, "Reserved" | "Unknown");
+            if unknown {
+                conflict_finding(
+                    out,
+                    "ColorMatrixCoefficientsConflict",
+                    format!(
+                        "Conflict detected. The container says the color matrix coefficients is {name} ({m}), but the essence colour metadata is unknown."
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// AVI: `avih` (container main header) compared with the first video stream header
+/// (`strh` rate/scale/length/handler) and `strf` BITMAPINFOHEADER (essence).
+fn avi_conflicts(a: &avi::AviInfo, out: &mut Vec<Finding>) {
+    if a.width > 0
+        && a.height > 0
+        && a.essence_width > 0
+        && a.essence_height > 0
+        && (a.width != a.essence_width || a.height != a.essence_height)
+    {
+        conflict_finding(
+            out,
+            "VideoSizeConflict",
+            format!(
+                "Conflict detected. The container says the dimensions are {}x{}, but the essence says the dimensions are {}x{}.",
+                a.width, a.height, a.essence_width, a.essence_height
+            ),
+        );
+    }
+    if !a.video_handler.is_empty()
+        && !a.video_compression.is_empty()
+        && !a.video_handler.eq_ignore_ascii_case(&a.video_compression)
+    {
+        conflict_finding(
+            out,
+            "FormatConflict",
+            format!(
+                "Conflict detected. The container says the format is {}, but the essence says it is {}.",
+                a.video_handler, a.video_compression
+            ),
+        );
+    }
+    if a.microseconds_per_frame > 0 && a.video_scale > 0 && a.video_rate > 0 {
+        let container_fps = 1_000_000.0 / a.microseconds_per_frame as f64;
+        let essence_fps = a.video_rate as f64 / a.video_scale as f64;
+        if (container_fps - essence_fps).abs() > 0.01 * container_fps.max(essence_fps).max(1.0) {
+            conflict_finding(
+                out,
+                "FrameRateAndFieldOrderConflict",
+                format!(
+                    "Conflict detected. The container says the frame rate is {}:{}, but the essence says it is {}:{}.",
+                    1_000_000u64, a.microseconds_per_frame, a.video_rate, a.video_scale
+                ),
+            );
+        }
+    }
+    if a.total_frames > 0 && a.video_length > 0 && a.total_frames != a.video_length {
+        conflict_finding(
+            out,
+            "FrameCountConflict",
+            format!(
+                "Conflict detected. The container says the frame count is {}, but the essence says it is {}.",
+                a.total_frames, a.video_length
+            ),
+        );
+    }
+    if a.total_frames > 0 && a.video_length > 0 && a.microseconds_per_frame > 0 && a.video_scale > 0 && a.video_rate > 0
+    {
+        let container_ms = a.total_frames as f64 * a.microseconds_per_frame as f64 / 1000.0;
+        let essence_ms = a.video_length as f64 * a.video_scale as f64 / a.video_rate as f64 * 1000.0;
+        let tolerance = (container_ms.max(essence_ms) * 0.01).max(20.0);
+        if (container_ms - essence_ms).abs() > tolerance {
+            conflict_finding(
+                out,
+                "DurationConflict",
+                format!(
+                    "Conflict detected. The container says the duration is {:.0} ms, but the essence says it is {:.0} ms.",
+                    container_ms, essence_ms
+                ),
+            );
+        }
+    }
+}
+
+/// Container-vs-essence conflict detectors over what the native probes expose:
+/// ISO-BMFF `tkhd` vs sample-entry dimensions and unspecified colour codes, AVI
+/// `avih`/`strh` vs `strf` BITMAPINFOHEADER, plus declared-audio vs probe audio.
+/// Formats/properties without independent container and essence values emit nothing.
+pub struct ConflictProvider;
+
+impl AnalysisProvider for ConflictProvider {
+    fn name(&self) -> &str {
+        "conflicts"
+    }
+
+    fn analyze(&self, ctx: &AnalysisContext<'_>) -> Vec<Finding> {
+        let mut out = Vec::new();
+        let Some(media) = probe_media(ctx.bytes) else {
+            return out;
+        };
+        match &media {
+            MediaProbe::IsoBmff(info) => iso_bmff_conflicts(info, &mut out),
+            MediaProbe::Avi(info) => avi_conflicts(info, &mut out),
+            _ => {}
+        }
+        if let Some(doc) = ctx.document {
+            let declared_audio = doc.audio.len();
+            if declared_audio > 0 && media.audio_count() == Some(0) {
+                out.push(Finding::warning(
+                    "missing-audio",
+                    format!("expected {declared_audio} audio track(s) but media probe found 0"),
+                ));
+            }
+        }
+        out
+    }
+}
+
 /// Scan a list of frame timecodes (`HH:MM:SS:FF` or `HH:MM:SS;FF`) at `fps`.
 ///
 /// Reports:
@@ -497,9 +932,33 @@ mod tests {
     #[test]
     fn v1_engine_has_expected_providers() {
         let engine = AnalysisEngine::v1();
-        assert_eq!(engine.provider_names(), vec!["container-sanity", "missing-subtitle"]);
+        assert_eq!(engine.provider_names(), vec!["container-sanity", "conflicts", "missing-subtitle"]);
         let default_engine = AnalysisEngine::default();
         assert_eq!(default_engine.provider_names(), engine.provider_names());
+    }
+
+    #[test]
+    fn conflict_schema_lists_twenty_documented_ids() {
+        let ids: Vec<&str> = CONFLICTS.iter().map(|c| c.id).collect();
+        assert_eq!(ids.len(), 20);
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), 20);
+        assert_eq!(CONFLICTS.iter().filter(|c| c.inline).count(), 14);
+        for id in [
+            "VideoSizeConflict", "DurationConflict", "FrameCountConflict", "TimeScaleConflict",
+            "FormatConflict", "BitRateConflict", "BitDepthConflict", "SubsamplingConflict",
+            "ColorSpaceConflict", "ColorPrimariesConflict", "ColorMatrixCoefficientsConflict",
+            "ColorTransferCharacteristicsConflict", "RangeConflict", "AlphaChannelConflict",
+            "LanguageConflict", "FrameRateAndFieldOrderConflict", "FramerateConflict",
+            "FieldOrderConflict", "PixelAspectRatioConflict", "CleanApertureConflict",
+        ] {
+            assert!(conflict_spec(id).is_some(), "missing {id}");
+            assert!(conflict_schema_json()["conflicts"].as_array().unwrap().iter().any(|c| c["id"] == id));
+        }
+        assert_eq!(conflict_schema_json()["count"], 20);
+        assert_eq!(conflict_schema_json()["inline_count"], 14);
     }
 
     #[test]

@@ -8,7 +8,7 @@ converter (Windows x64 first, portable core).
 - Clean-room rules: `../cleanroom-spec/01-methodology.md`; decisions: `../cleanroom-spec/96-unknowns-register.md`
 
 ## Status
-- [x] `opensight-engine` crate: Engine plain-text command dispatcher (spec 20 §9.1), WebSocket server (text + binary frames), URI dispatch and URL→XML task conversion/dispatch (SW-03), analysis providers (SW-04), HDR tone-map module, WAV trim + tests
+- [x] `opensight-engine` crate: Engine plain-text command dispatcher (spec 20 §9.1), WebSocket server (text + binary frames), URI dispatch and URL→XML task conversion/dispatch (SW-03; open/close/server tasks only — no product licensing), analysis providers (SW-04: container sanity, container-vs-essence conflict detectors, missing subtitle/missing audio), ITU-R BS.1770-4 loudness (`loudness` module, CLI + HTTP), clean-room iTunes Store Package validator (SW-06: 9 profiles, 69 documented rules, CLI + HTTP), HDR tone-map module, WAV trim + tests
 - [x] optional runtime FFmpeg/FFprobe bridge (`ffprobe` / `frame` CLI; env overrides `OPENSIGHT_FFMPEG`, `OPENSIGHT_FFPROBE`; never a static GPL link)
 - [x] embedded Web GUI (`opensight ui <port> [file]`): layout-aligned shell — 9-menu top bar, Welcome/Recent Media screen, centre player stage with real `<video controls>` / `<audio controls>` media from `GET /api/media` (HTTP Range 206), `<img>` previews and FFmpeg `/api/frame` fallback thumbnails, transport/scrubber/jump/loop wired to the media element, live WebAudio `AnalyserNode` meters and scopes (oscilloscope while playing; frame-derived Luma/Vector/Parade when paused), right Inspector with `Container · Video · Audio · Subtitles · Time · Flags` tabs and an `Inspect | Edit` toggle, bottom dock with `Analysis` (Conflicts + `N issue(s) found`), `Scopes`, `Meters`, `Time`, `Export` (`copy` / `mp4-h264-aac` / `webm-vp9-opus` form → `POST /api/transcode` with job list), `HDR Calculator` and `Engine Console`, and a `localStorage` Preferences dialog for playback/overlay/export defaults. Assets in `ui/` compiled into the binary, loopback-only std HTTP server, no external requests
 - [ ] native demux/decode for additional open containers; MP4 `colr` colour metadata (primaries/transfer/matrix/range), AVI video fourcc + audio stream formats and MP4 audio/subtitle sample entries are parsed, while bit depth/chroma from bitstream headers, GOP structure, chapters, timecode tracks and per-frame flags are not parsed by the native probes yet
@@ -17,21 +17,23 @@ converter (Windows x64 first, portable core).
 ## URI tasks and binary WebSocket frames
 
 - **URL → XML task (SW-03)** — `opensight_engine::uri::to_xml_task(uri)` converts
-  `switch://open?...`, `switch://close?...`, `switch://server?...` and
-  `switch://license?...` / `switch-license://<payload>` into the native task schema
+  `switch://open?...`, `switch://close?...` and `switch://server?...` into the native task schema
   `<open file="..." jumptotime="..." jumptotimecode="..." timecodesource="..." jumptoframe="..."/>`,
-  `<close file="..."/>`, `<server port="..." file="..."/>` and `<license serialNumber="..."/>`.
+  `<close file="..."/>` and `<server port="..." file="..."/>`.
   Scheme and verb are case-insensitive (a `/` suffix on the verb is dropped), query keys are
   lowercased, values are percent-decoded, known attributes are emitted in canonical order with
   XML-escaped values, and unknown schemes/verbs or invalid/missing required attributes return
-  `None`. `switch-license://<payload>` uses the payload as `serialNumber` when no query is
-  present; with a query, `serialNumber` comes from the `serialNumber` parameter.
+  `None`. Product licensing is not part of this Apache-2.0 build: `switch://license...` and
+  `switch-license://...` URIs are treated as unknown and return `Unknown` / `None` / `Err`, and
+  the Engine has no licensing state, `LicenseInfo` type or `license ...` commands
+  (`license level` / `license set ...` are unknown commands with no reply, exactly like any
+  other unrecognised command). The Engine's inspect replies still carry the documented
+  protocol key `"license required": false`, which is a constant schema key and never a gate.
 - **Task dispatch** — `opensight_engine::uri::dispatch_task(&mut engine, uri)` maps tasks onto
   existing Engine behaviour: `open` opens the document in the Engine (`Engine::open_document`;
   jump attributes are carried in the XML but the Engine has no seek state), `close` sends
-  `close window`, `server` sends `start server <port> <file>`, and `license` sends
-  `license set <serialNumber>` (the Engine replies with its deprecated-license error when a
-  document is open and is silent otherwise). Invalid URIs return `Err`.
+  `close window`, and `server` sends `start server <port> <file>`. Invalid URIs (including
+  licence URIs) return `Err`.
 - **CLI** — `opensight uri <uri>` adds an `"xml"` field when the URI maps to a task;
   `opensight task <uri>` converts and dispatches on a fresh Engine and prints
   `{"xml": "...", "replies": ["<Engine JSON reply>", ...]}` (exit `3` for invalid tasks).
@@ -39,6 +41,110 @@ converter (Windows x64 first, portable core).
   (connection stays open, no reply). Outgoing video frame payloads use
   `ws::encode_video_frame(frame_number, image_bytes)` → `[0x01][BE32 frame_number][00 00 00][image bytes]`
   and `ws::write_binary_frame(stream, payload)` sends them as an unmasked binary frame.
+
+## Loudness (ITU-R BS.1770-4)
+
+`opensight_engine::loudness` implements BS.1770-4 programme loudness for PCM audio:
+
+- **K-weighting** at 48 kHz: stage-1 high-shelf biquad + stage-2 RLB high-pass biquad with the
+  BS.1770-4 48 kHz coefficient sets; final offset `-0.691`.
+- **Blocks**: 400 ms momentary blocks with 75 % overlap (100 ms hop); 3 s short-term windows
+  (100 ms hop, max reported); integrated loudness with absolute gate **-70 LUFS** and relative
+  gate **-10 LU** below the absolute-gated mean.
+- **Channel weights**: L = R = 1.0, mono = 1.0; 4/5-channel layouts weight surrounds 1.41;
+  6-channel 5.1 is `L, R, C, LFE, Ls, Rs` (LFE 0, surrounds 1.41); other layouts 1.0.
+- `analyze_pcm(interleaved: &[f32], channels, sample_rate) -> LoudnessReport` works on 48 kHz
+  directly; other rates are linearly interpolated to 48 kHz first (`resampled: true`, noted in
+  `notes`). Silence or buffers shorter than one 400 ms block yield `None` (JSON `null`) instead
+  of `-inf`.
+- `analyze_wav(bytes) -> Result<LoudnessReport, String>` decodes RIFF/WAVE PCM 8/16/24/32-bit
+  and IEEE float 32/64-bit; other encodings return an error.
+- **CLI** `opensight loudness <file.wav>` prints the `kind: "loudness"` JSON report (exit `2`
+  unreadable, `3` invalid/unsupported WAV, `64` usage).
+- **HTTP** `POST /api/loudness {"path": "..."}` returns the same report plus `path`
+  (`400` bad body/path, `404` unreadable file, `422` unsupported WAV).
+
+Data-source note: the Switch payload only exposes loudness *names* (`GatedLoudness70`,
+`RelativeGateOffset`, `MaxLoudness400Ms`, `MaxLoudness3Sec`, `ShortTerm3sUngatedLoudness`,
+`EbuR128Analyzer`, `%.2f LUFS`, …) and contains no threshold literal
+(`evidence/switch-runtime-constants.md` §3, gap G5). All numeric constants above therefore come
+from the public ITU-R BS.1770-4 recommendation, not from the payload. Calibration check: a
+stereo 1 kHz sine with peak amplitude 0.1 (-20 dBFS sine) reads ~ -20.0 LUFS; a mono copy reads
+~ -23.0 LUFS.
+
+## iTunes Store Package validator (SW-06)
+
+`opensight_engine::itunes` is a clean-room validator for the documented iTunes Store Package
+metadata and validation profiles (`evidence/switch-export-analysis-gaps.md` §2):
+
+- **Profiles** — the nine documented profiles, tags 0..8: Music Video (NTSC/PAL/HD),
+  Television (NTSC/PAL/HD), Film (NTSC/PAL/HD).
+- **Package fields** — Asset Type (`Feature` / `Preview`), Provider Name, Preview Territory,
+  Metadata Language, Primary Asset Locale, Primary Asset Name, `profile`, optional
+  `package_name` (≥ 6 chars, `a-zA-Z0-9_`, documented error text kept verbatim including its
+  "alphanumeric" wording quirk). Territories: `Worldwide (WW)` + 249 ISO 3166-1 alpha-2 entries
+  (`Andorra (AD)` … `Zimbabwe (ZW)`); the evidence gives the count and first/last entries but not
+  the full payload list, so the list is rebuilt from the public ISO set.
+- **Rules** — `RULES` embeds all 69 documented validation strings (2 summary + 67 messages) with
+  their `Switch.exe` offsets, evidence group and verbatim evidence text; four `…:`-abbreviated
+  payload strings are expanded in `message` and flagged `expanded: true`. `validate_package`
+  implements every rule as a concrete check: video/audio presence, 48 kHz minimum, max 8
+  tracks / 8 channels, track-count options `{1,2,3,7,8}`, one/two/three/seven/eight-track
+  speaker-arrangement rules, secondary/multiple-file skips, missing-channel aborts, SCC/ITT
+  subtitles, trimmed chapters, and the profile video/container/audio rules (MPEG-2 PS, 640 /
+  4:2:0 / BT.601 / PAR 1:1 / 23.976-24-29.97 fps for music video; 720 / 480-486 / crop-486 /
+  DAR 4:3-16:9 / MOV-or-PS / PAL 576 + MOV/PS fps rules for SD TV/Film; 1920x1080 or 1280x720 /
+  BT.709 / MOV / HD fps lists; LPCM vs MPEG-1 Layer II audio codec by family; Film HD
+  `video codec must be %1$s` defaulting to `ProRes 422 HQ`, overridable with
+  `required_video_codec`).
+- **Derived vs documented** — the rule strings and profile labels are literal evidence; the
+  **rule → profile binding is inferred** (evidence §6 item 7) and documented as a table in the
+  module docs and `PROFILE_RULES`. The PAL SD width rule keeps the literal message "…must be
+  740." while the constraint checks the standard PAL width 720 (payload inconsistency, noted in
+  the module docs). Package-field error wording and severities are OpenSight's own.
+  `MediaSummary` fields left `None` mean "not reported" and skip their rules.
+- **Input JSON** — `{"package": {...}, "media": {...}?}` (or a flat package object with an
+  optional embedded `"media"`). `media` carries `container`, `has_video`, `has_audio`,
+  `video_codec`, `width`, `height`, `crop_top/bottom`, `display_aspect_ratio`,
+  `pixel_aspect_ratio`, `chroma_subsampling`, `colorspace`, `frame_rate`, `scan_order`
+  (`progressive`/`interlaced`), `audio` (tracks with `label`, `channels`, `sample_rate`,
+  `bit_depth`, `codec`, `speaker_labels`, `in_primary_file`, `source_secondary`,
+  `multiple_files`), `subtitles` (`[{format}]`), `chapters` (`[{title, start_frame,
+  trimmed_off}]`).
+- **CLI** `opensight itunes-validate <json-file>` prints the `kind: "itunes validation"` report
+  (`ok`, `profile`, `violation count`, `summary` using "1 problem found." / "%1$d problems
+  found.", `violations: [{id, severity, message}]`); exit `2` unreadable, `3` invalid JSON,
+  `64` usage. **HTTP** `POST /api/itunes/validate` returns the same report (`400` bad JSON).
+
+## Conflict detectors (SW-04)
+
+`opensight_engine::analysis` adds the 20 documented container-vs-essence conflict identifiers
+(`CONFLICTS`, evidence §4.3) with their inspector-inline flag (14 inline, 6 executable-only),
+documented template/fragment and `Switch.exe` offset. `ConflictProvider` (registered in
+`AnalysisEngine::v1()` as `"conflicts"`, between `container-sanity` and `missing-subtitle`)
+emits findings whose `id` is the documented conflict ID where the native probes expose two
+independent values:
+
+- `VideoSizeConflict` — ISO-BMFF `tkhd` display size vs visual sample-entry size; AVI `avih`
+  vs `BITMAPINFOHEADER` dimensions.
+- `FormatConflict` — AVI `strh.fccHandler` vs `strf.biCompression`.
+- `FrameRateAndFieldOrderConflict` — AVI `avih` microseconds-per-frame vs `strh` dwRate/dwScale.
+- `FrameCountConflict` / `DurationConflict` — AVI `avih` frame count/duration vs `strh`
+  dwLength-derived values.
+- `ColorPrimariesConflict`, `ColorTransferCharacteristicsConflict`,
+  `ColorMatrixCoefficientsConflict` — ISO-BMFF `colr` codes that are unspecified, reserved or
+  unknown.
+- `missing-audio` (OpenSight's own id, not one of the 20): declared audio tracks vs probe audio
+  count; `missing-subtitle` stays in its existing provider.
+
+Honest gaps: no probe exposes independent container/essence values yet for `TimeScale`,
+`BitRate`, `BitDepth`, `Subsampling`, `ColorSpace` (opaque ICC `colr` types are not evaluated),
+`Range`, `AlphaChannel`, `Language`, `Framerate`, `FieldOrder`, `PixelAspectRatio`, or
+`CleanAperture`, so those specs are listed but emit nothing. The payload has no tolerance or
+per-container rule table (evidence gap 18); thresholds here are clean-room heuristics (AVI
+frame rate within 1 %, duration within max(1 %, 20 ms), exact dimensions/frame count).
+`GET /api/conflicts/schema` returns the 20 IDs, inline flags, template status/offsets,
+implemented checks and gap notes.
 
 ## Web GUI
 
@@ -138,6 +244,9 @@ inspected at startup). `ui/index.html`, `ui/app.js` and `ui/style.css` are embed
 | `GET /api/media?path=...` | local media bytes with extension-based Content-Type, `Accept-Ranges: bytes`, single-range `Range: bytes=…` → `206` + `Content-Range` (`200` full, `416` unsatisfiable, 512 MiB cap) |
 | `GET /api/frame?path=...&t=<secs>` | one PNG frame extracted via the optional FFmpeg bridge (`image/png`; `422` when FFmpeg is absent/fails, `404` missing file, `400` bad `t`) |
 | `POST /api/transcode` `{"input","output","args":["..."]}` | runs the optional FFmpeg bridge and returns `{"kind":"transcoded","input","output","args","size"}` (`404` missing input, `422` ffmpeg failure) |
+| `POST /api/loudness` `{"path":"..."}` | ITU-R BS.1770-4 report (`kind: "loudness"`, `integrated_lufs`, `momentary_max_lufs`, `short_term_max_lufs`, `ungated_lufs`, `relative_gate_lufs`, block counts, `gating`, `notes`, `path`; `404` unreadable, `422` unsupported WAV) |
+| `POST /api/itunes/validate` `{"package":{...},"media":{...}?}` | iTunes Store Package validation report (`kind: "itunes validation"`, `ok`, `profile`, `violation count`, `summary`, `violations`; validation failures are still HTTP `200`, malformed bodies `400`) |
+| `GET /api/conflicts/schema` | the 20 documented conflict IDs with `inline`, `template`, `template_status`, `evidence_offset`, plus `implemented_checks` and gap `notes` |
 
 Request bodies are capped at 64 KiB (`413`); path/JSON/validation failures return
 `{"error":"..."}` JSON with `400`/`404`/`416`/`422`. Exit codes for `opensight ui`: `64` bad
@@ -172,3 +281,11 @@ port/usage, `2` unreadable warm-up file, `3` malformed media, `6` port already b
     cargo run --bin opensight -- transcode <in> <out> [ffmpeg args...] # convert/remux via FFmpeg bridge
     cargo run --bin opensight -- uri "switch://open?file=clip.mp4"      # action JSON + task xml
     cargo run --bin opensight -- task "switch://server?port=8765&file=clip.mp4" # XML task + Engine replies
+    cargo run --bin opensight -- loudness <file.wav>            # BS.1770-4 loudness JSON
+    cargo run --bin opensight -- itunes-validate package.json   # iTunes package validation JSON
+
+## License
+
+OpenSight is licensed under the Apache License, Version 2.0 — see [`LICENSE`](LICENSE).
+The clean-room specification documents under `docs/cleanroom/` are reference material and are
+not part of the product licensing code (which was removed from this OSS build).
