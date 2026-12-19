@@ -23,6 +23,7 @@
 //! * `GET /api/conflicts/schema` — the 20 documented container-vs-essence conflict IDs.
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -323,6 +324,10 @@ impl UiState {
                 "POST" => Self::api_itunes_validate(&req.body),
                 _ => method_not_allowed("POST"),
             },
+            "/api/itunes/build" => match method.as_str() {
+                "POST" => Self::api_itunes_build(&req.body),
+                _ => method_not_allowed("POST"),
+            },
             "/api/conflicts/schema" => match method.as_str() {
                 "GET" => Response::json(200, crate::analysis::conflict_schema_json()),
                 _ => method_not_allowed("GET"),
@@ -572,6 +577,17 @@ impl UiState {
         let result = (|| -> Result<Value, ApiError> {
             let v = parse_json_object(body)?;
             crate::itunes::validation_report(&v).map_err(ApiError::bad_request)
+        })();
+        api_result(result)
+    }
+
+    /// `POST /api/itunes/build` — write an `.itmsp` package folder (`metadata.xml` +
+    /// copied assets with MD5 checksums) from a JSON package spec.
+    fn api_itunes_build(body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            crate::itunes_build::build_package(&v, Path::new("itunes"))
+                .map_err(ApiError::bad_request)
         })();
         api_result(result)
     }

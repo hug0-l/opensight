@@ -142,7 +142,14 @@ fn film_hd_media() -> MediaSummary {
 
 fn valid_media_for(profile: u8) -> MediaSummary {
     match profile {
-        0 | 1 => mv_media(),
+        0 => mv_media(),
+        1 => {
+            // PAL music-video profile checks 25 fps.
+            let mut m = mv_media();
+            m.frame_rate = Some(25.0);
+            m.scan_order = Some(ScanOrder::Progressive);
+            m
+        }
         2 => mv_hd_media(),
         3 => tv_ntsc_media(),
         4 => tv_pal_media(),
@@ -371,6 +378,12 @@ fn valid_packages_pass_for_all_nine_profiles() {
     for profile in 0..=8u8 {
         let media = valid_media_for(profile);
         let violations = check(profile, &media);
+        if profile == 2 {
+            // Recovered quirk: Music Video (HD) unconditionally adds mv-no-prores
+            // once a primary video exists, so this profile can never validate cleanly.
+            assert!(ids(&violations).contains(&"mv-no-prores"), "{violations:#?}");
+            continue;
+        }
         assert!(
             violations.is_empty(),
             "profile {profile} ({}) should validate cleanly, got: {:#?}",
@@ -947,7 +960,8 @@ fn subtitles_must_be_scc_or_itt_and_trimmed_chapters_are_reported() {
 
 #[test]
 fn music_video_ntsc_and_pal_rules_match_documented_messages() {
-    // Music Video (PAL) shares the documented music-video rule group (inferred binding).
+    // Music Video (PAL) shares the documented music-video rule group but tests 25 fps
+    // while reusing the 29.97 wording (recovered quirk).
     for profile in [0u8, 1] {
         let mut m = mv_media();
         m.container = Some("QuickTime MOV".into());
@@ -956,7 +970,7 @@ fn music_video_ntsc_and_pal_rules_match_documented_messages() {
         m.width = Some(720);
         m.height = Some(576);
         m.pixel_aspect_ratio = Some("4:3".into());
-        m.frame_rate = Some(23.976);
+        m.frame_rate = Some(if profile == 1 { 25.0 } else { 23.976 });
         m.scan_order = Some(ScanOrder::Interlaced);
         m.audio_tracks = vec![AudioTrackSummary::new("1", 2)
             .with_sample_rate(48_000)
@@ -966,21 +980,25 @@ fn music_video_ntsc_and_pal_rules_match_documented_messages() {
         m.video_codec = Some("ProRes 422 HQ".into());
         let v = check(profile, &m);
         let got = ids(&v);
-        for want in [
+        let mut want = vec![
             "mv-container-mpeg2-ps",
             "mv-chroma-420",
             "mv-colorspace-bt601",
             "mv-width-640",
             "mv-height-max-480",
             "mv-par-1-1",
-            "fps-23976-progressive",
             "audio-bit-depth-16-24",
             "mv-mp2-stereo-primary",
             "mv-audio-codec-lpcm-or-mp2",
             "mv-no-prores",
-        ] {
+        ];
+        if profile == 0 {
+            want.push("fps-23976-progressive");
+        }
+        for want in want {
             assert!(got.contains(&want), "profile {profile}: missing {want} in {got:?}");
         }
+        assert!(!got.contains(&"mv-fps-options"), "allowed frame rate must not emit the fps list rule");
         assert!(!got.contains(&"mv-fps-options"), "23.976 is an allowed frame rate");
         assert_eq!(message(&v, "mv-container-mpeg2-ps"), "The container type must be MPEG-2 Program Stream.");
         assert_eq!(message(&v, "mv-chroma-420"), "The chroma subsampling must be 4:2:0.");
@@ -988,7 +1006,9 @@ fn music_video_ntsc_and_pal_rules_match_documented_messages() {
         assert_eq!(message(&v, "mv-width-640"), "The encoded video width must be 640.");
         assert_eq!(message(&v, "mv-height-max-480"), "The encoded video height must not exceed 480.");
         assert_eq!(message(&v, "mv-par-1-1"), "The pixel aspect ratio (PAR) must be 1:1 (square pixels).");
-        assert_eq!(message(&v, "fps-23976-progressive"), "Video with a frame rate of 23.976 fps must be progressive.");
+        if profile == 0 {
+            assert_eq!(message(&v, "fps-23976-progressive"), "Video with a frame rate of 23.976 fps must be progressive.");
+        }
         assert_eq!(message(&v, "audio-bit-depth-16-24"), "The audio in track 1 must be either 16-bit or 24-bit.");
         assert_eq!(message(&v, "mv-mp2-stereo-primary"), "MPEG-1 Layer II stereo audio must be in the primary media file.");
         assert_eq!(
@@ -1055,20 +1075,26 @@ fn music_video_hd_and_television_hd_rules() {
     m.frame_rate = Some(25.0);
     m.scan_order = Some(ScanOrder::Interlaced);
     let v = check(2, &m);
-    assert_eq!(ids(&v), vec!["fps-25-progressive"]);
+    assert!(ids(&v).contains(&"fps-25-progressive"));
+    assert!(ids(&v).contains(&"mv-no-prores"));
     assert_eq!(message(&v, "fps-25-progressive"), "Video with a frame rate of 25 fps must be progressive.");
+    assert_eq!(
+        message(&v, "mv-no-prores"),
+        "Switch does not currently support ProRes in an MPEG-2 Program Stream, which is required for this profile."
+    );
 
     let mut m = mv_hd_media();
     m.frame_rate = Some(29.97);
     m.scan_order = Some(ScanOrder::Progressive);
     let v = check(2, &m);
-    assert_eq!(ids(&v), vec!["fps-2997-interlaced"]);
+    assert!(ids(&v).contains(&"fps-2997-interlaced"));
+    assert!(ids(&v).contains(&"mv-no-prores"));
     assert_eq!(message(&v, "fps-2997-interlaced"), "Video with a frame rate of 29.97 fps must be interlaced.");
 
-    // Music Video (HD) accepts LPCM too.
+    // Music Video (HD) accepts LPCM too, but the unconditional mv-no-prores remains.
     let mut m = mv_hd_media();
     m.audio_tracks = vec![AudioTrackSummary::lpcm_48k("1", 2, 16).with_labels(&["L", "R"])];
-    assert!(check(2, &m).is_empty());
+    assert_eq!(ids(&check(2, &m)), vec!["mv-no-prores"]);
 
     // Television (HD): 1920x1080 or 1280x720, BT.709, 4-option fps list (29.97 either scan), MOV, MP2.
     let mut m = tv_hd_media();

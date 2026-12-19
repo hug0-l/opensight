@@ -240,10 +240,12 @@ pub const PROFILE_RULES: [&[&str]; 9] = [
         "mv-fps-options", "audio-bit-depth-16-24", "mv-mp2-stereo-primary",
         "mv-audio-codec-lpcm-or-mp2", "mv-no-prores",
     ],
-    // 2 Music Video (HD) — 1920x1080 block at offsets 7731056-7731264
+    // 2 Music Video (HD) — 1920x1080 block at offsets 7731056-7731264. The original
+    // unconditionally emits mv-no-prores once a primary video exists (so this profile can
+    // never pass); kept for parity, see validate_profile_media.
     &[
         "width-1920", "height-1080", "fps-25-progressive", "fps-2997-interlaced",
-        "hd-fps-options", "mv-audio-codec-lpcm-or-mp2",
+        "hd-fps-options", "mv-audio-codec-lpcm-or-mp2", "mv-no-prores",
     ],
     // 3 Television (NTSC) — 720-line / 480-486 / DAR block + MOV-or-PS + MPEG-1 Layer II
     &[
@@ -1638,13 +1640,6 @@ fn validate_profile_audio(
                 emit(out, id, &[]);
             }
         }
-        "mv-no-prores" => {
-            if let Some(codec) = &media.video_codec {
-                if is_prores(codec) {
-                    emit(out, id, &[]);
-                }
-            }
-        }
         "video-codec-must-be" => {
             let expected = field_text(package, &["required_video_codec", "video_codec"])
                 .filter(|s| !s.is_empty())
@@ -1737,7 +1732,23 @@ fn validate_profile_media(profile: ProfileSpec, package: &Value, media: &MediaSu
                     }
                 }
             }
-            "mv-fps-options" => require_fps_in(media, out, id, &[FPS_23_976, FPS_24, FPS_29_97]),
+            "mv-fps-options" => {
+                if profile.tag == 1 {
+                    // Music Video (PAL): tests 25.0 fps but reuses the 29.97 wording.
+                    require_fps_in(media, out, id, &[FPS_25]);
+                } else {
+                    require_fps_in(media, out, id, &[FPS_23_976, FPS_24, FPS_29_97]);
+                }
+            }
+            "mv-no-prores" => {
+                // Quirk: Music Video (HD) emits this unconditionally; other music-video
+                // profiles only when the primary video codec is ProRes.
+                if profile.tag == 2
+                    || media.video_codec.as_deref().map(is_prores).unwrap_or(false)
+                {
+                    emit(out, id, &[]);
+                }
+            }
             "hd-fps-options" | "hd-fps-options-2" => {
                 require_fps_in(media, out, id, &[FPS_23_976, FPS_24, FPS_25, FPS_29_97])
             }

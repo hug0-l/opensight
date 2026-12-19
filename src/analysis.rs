@@ -635,6 +635,41 @@ pub fn conflict_schema_json() -> Value {
     })
 }
 
+/// Recovered equality policy for metric/enum/format conflict helpers: equal values or
+/// either value 0 never conflict. Value `2` means "unknown" and is ignored, except for
+/// the three color-description properties where the literal code 2 is meaningful.
+pub fn conflict_value_differs(a: u32, b: u32, color_property: bool) -> bool {
+    if a == b || a == 0 || b == 0 {
+        return false;
+    }
+    if !color_property && (a == 2 || b == 2) {
+        return false;
+    }
+    true
+}
+
+/// Rational helper: cross-multiplies; zero numerators/denominators never conflict.
+pub fn conflict_ratio_differs(an: i64, ad: i64, bn: i64, bd: i64) -> bool {
+    if ad == 0 || bd == 0 || an == 0 || bn == 0 {
+        return false;
+    }
+    an.saturating_mul(bd) != bn.saturating_mul(ad)
+}
+
+/// Language helper: conflicts only when 3-character codes differ and neither is
+/// `und` nor the backtick placeholder.
+pub fn conflict_language_differs(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.trim().to_ascii_lowercase();
+    let (a, b) = (norm(a), norm(b));
+    if a == b || a.len() != 3 || b.len() != 3 {
+        return false;
+    }
+    if a == "und" || b == "und" || a == "```" || b == "```" {
+        return false;
+    }
+    true
+}
+
 fn conflict_finding(out: &mut Vec<Finding>, id: &str, message: String) {
     // Every documented conflict detector is a warning-row detector (yellow warning icon).
     debug_assert!(conflict_spec(id).is_some(), "unknown conflict id {id}");
@@ -935,6 +970,32 @@ mod tests {
         assert_eq!(engine.provider_names(), vec!["container-sanity", "conflicts", "missing-subtitle"]);
         let default_engine = AnalysisEngine::default();
         assert_eq!(default_engine.provider_names(), engine.provider_names());
+    }
+
+    #[test]
+    fn conflict_equality_policy_matches_recovered_helpers() {
+        // equal / zero never conflict
+        assert!(!conflict_value_differs(5, 5, false));
+        assert!(!conflict_value_differs(0, 7, false));
+        assert!(!conflict_value_differs(7, 0, false));
+        // value 2 = unknown -> ignored except for color properties
+        assert!(!conflict_value_differs(2, 7, false));
+        assert!(!conflict_value_differs(7, 2, false));
+        assert!(conflict_value_differs(2, 7, true));
+        assert!(conflict_value_differs(1, 2, true));
+        assert!(!conflict_value_differs(2, 2, true));
+        assert!(conflict_value_differs(1, 6, false));
+        // rationals cross-multiply; zero denominator/numerator skip
+        assert!(!conflict_ratio_differs(1, 2, 2, 4));
+        assert!(conflict_ratio_differs(1, 2, 1, 3));
+        assert!(!conflict_ratio_differs(1, 0, 2, 1));
+        assert!(!conflict_ratio_differs(0, 1, 2, 1));
+        // language: und and ``` placeholders skip
+        assert!(!conflict_language_differs("eng", "eng"));
+        assert!(conflict_language_differs("eng", "fra"));
+        assert!(!conflict_language_differs("eng", "und"));
+        assert!(!conflict_language_differs("```", "eng"));
+        assert!(!conflict_language_differs("en", "fr"));
     }
 
     #[test]
