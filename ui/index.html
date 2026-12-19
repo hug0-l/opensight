@@ -281,6 +281,8 @@
             <span class="insp-footer-note" id="insp-footer-note">Transcode &amp; frame export via the local FFmpeg bridge</span>
             <div class="export-menu" id="export-menu" role="menu" hidden>
               <button type="button" class="menu-item" role="menuitem" data-action="dock:export"><span class="menu-item-label">Export Movie / Transcode…</span></button>
+              <button type="button" class="menu-item" role="menuitem" data-action="itunes-package"><span class="menu-item-label">iTunes Store Package…</span></button>
+              <button type="button" class="menu-item" role="menuitem" data-action="export-progress"><span class="menu-item-label">Export Progress…</span></button>
               <button type="button" class="menu-item" role="menuitem" data-action="export-frame"><span class="menu-item-label">Export Current Frame…</span></button>
               <button type="button" class="menu-item" role="menuitem" data-action="export-inspector"><span class="menu-item-label">Export Inspector Report…</span></button>
             </div>
@@ -439,6 +441,7 @@
                   <div class="export-jobs-empty"><b>No export jobs.</b><span>Started jobs appear here with their output path, size or error.</span></div>
                 </div>
                 <footer class="beat-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" id="export-progress-open" title="Open the Export Progress window">Export Progress…</button>
                   <button type="button" class="btn btn-ghost btn-sm" id="export-clear">Clear</button>
                 </footer>
               </div>
@@ -534,46 +537,479 @@
   </main>
 
   <!-- Preferences: stored in browser localStorage (opensight.preferences) -->
-  <dialog class="dialog" id="pref-dialog" aria-labelledby="pref-title">
+  <dialog class="dialog dialog-wide" id="pref-dialog" aria-labelledby="pref-title">
     <form method="dialog" class="dialog-form" id="pref-form" autocomplete="off">
       <header class="dialog-head">
         <h3 id="pref-title">Preferences</h3>
-        <p>Stored only in this browser (<code>localStorage</code>) and applied to playback defaults, the stage overlays and export defaults.</p>
+        <p>Stored only in this browser (<code>localStorage</code>) and applied to playback defaults, the stage overlays, display preferences, audio processing and export defaults.</p>
       </header>
-      <fieldset class="pref-group">
-        <legend>Playback defaults</legend>
-        <label class="pref-row pref-check"><input type="checkbox" id="pref-loop"><span>Loop playback by default</span></label>
-        <label class="pref-row"><span>Playback speed</span>
-          <select id="pref-speed">
-            <option value="0.25">0.25×</option>
-            <option value="0.5">0.5×</option>
-            <option value="0.75">0.75×</option>
-            <option value="1">1× (normal)</option>
-            <option value="1.25">1.25×</option>
-            <option value="1.5">1.5×</option>
-            <option value="2">2×</option>
-          </select>
-        </label>
-        <label class="pref-row pref-check"><input type="checkbox" id="pref-overlays"><span>Show stage overlay badges by default</span></label>
-      </fieldset>
-      <fieldset class="pref-group">
-        <legend>Export defaults</legend>
-        <label class="pref-row"><span>Default preset</span>
-          <select id="pref-export-preset">
-            <option value="copy">copy — remux streams, no re-encode</option>
-            <option value="mp4-h264-aac">mp4-h264-aac — H.264 + AAC</option>
-            <option value="webm-vp9-opus">webm-vp9-opus — VP9 + Opus</option>
-          </select>
-        </label>
-        <label class="pref-row"><span>Default output directory</span>
-          <input type="text" id="pref-export-dir" placeholder="Same folder as the source file" spellcheck="false" autocomplete="off">
-        </label>
-      </fieldset>
+      <div class="pref-tabs" role="tablist" aria-label="Preferences pages">
+        <button type="button" class="pref-tab is-active" role="tab" aria-selected="true" data-pref-tab="general" id="pref-tab-general" aria-controls="pref-panel-general">General</button>
+        <button type="button" class="pref-tab" role="tab" aria-selected="false" data-pref-tab="update" id="pref-tab-update" aria-controls="pref-panel-update">Update</button>
+        <button type="button" class="pref-tab" role="tab" aria-selected="false" data-pref-tab="display" id="pref-tab-display" aria-controls="pref-panel-display">Display</button>
+        <button type="button" class="pref-tab" role="tab" aria-selected="false" data-pref-tab="audio" id="pref-tab-audio" aria-controls="pref-panel-audio">Audio</button>
+      </div>
+
+      <div class="pref-panel" data-pref-panel="general" id="pref-panel-general" role="tabpanel" aria-labelledby="pref-tab-general">
+        <fieldset class="pref-group">
+          <legend>Playback defaults</legend>
+          <label class="pref-row pref-check"><input type="checkbox" id="pref-loop"><span>Loop playback by default</span></label>
+          <label class="pref-row"><span>Playback speed</span>
+            <select id="pref-speed">
+              <option value="0.25">0.25×</option>
+              <option value="0.5">0.5×</option>
+              <option value="0.75">0.75×</option>
+              <option value="1">1× (normal)</option>
+              <option value="1.25">1.25×</option>
+              <option value="1.5">1.5×</option>
+              <option value="2">2×</option>
+            </select>
+          </label>
+          <label class="pref-row pref-check"><input type="checkbox" id="pref-overlays"><span>Show stage overlay badges by default</span></label>
+        </fieldset>
+        <fieldset class="pref-group">
+          <legend>Growing files</legend>
+          <label class="pref-row pref-check"><input type="checkbox" id="pref-watch-growing"><span>Watch growing files and reload when the file changes</span></label>
+          <p class="pref-note">Polls <code>/api/watch</code> (a cheap stat) while a document is open. When the size or modification time changes, the document is re-inspected.</p>
+        </fieldset>
+        <fieldset class="pref-group">
+          <legend>Export defaults</legend>
+          <label class="pref-row"><span>Default preset</span>
+            <select id="pref-export-preset">
+              <option value="copy">copy — remux streams, no re-encode</option>
+              <option value="mp4-h264-aac">mp4-h264-aac — H.264 + AAC</option>
+              <option value="webm-vp9-opus">webm-vp9-opus — VP9 + Opus</option>
+            </select>
+          </label>
+          <label class="pref-row"><span>Default output directory</span>
+            <input type="text" id="pref-export-dir" placeholder="Same folder as the source file" spellcheck="false" autocomplete="off">
+          </label>
+        </fieldset>
+      </div>
+
+      <div class="pref-panel" data-pref-panel="update" id="pref-panel-update" role="tabpanel" aria-labelledby="pref-tab-update" hidden>
+        <fieldset class="pref-group">
+          <legend>Update</legend>
+          <div class="pref-row"><span>Installed version</span><b class="mono" id="pref-version">—</b></div>
+          <div class="pref-row"><span>Update channel</span><span id="pref-update-channel">Local build · offline</span></div>
+          <div class="pref-row"><span>Last checked</span><span id="pref-last-checked">Never</span></div>
+          <p class="pref-note" id="pref-update-status">No network update service is configured. The check asks the local server for its version only.</p>
+          <label class="pref-row pref-check"><input type="checkbox" id="pref-update-auto"><span>Remember automatic update checks in preferences</span></label>
+          <div class="pref-row pref-row-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="pref-update-check">Check for Updates</button>
+          </div>
+        </fieldset>
+      </div>
+
+      <div class="pref-panel" data-pref-panel="display" id="pref-panel-display" role="tabpanel" aria-labelledby="pref-tab-display" hidden>
+        <fieldset class="pref-group">
+          <legend>Hardware decoding &amp; rendering</legend>
+          <p class="pref-note" id="pref-hw-status">Querying <code>/api/hwaccel</code> for hardware encoder availability…</p>
+          <label class="pref-row pref-check"><input type="checkbox" id="pref-hw-decode"><span>Hardware-accelerated decode when available</span></label>
+          <label class="pref-row pref-check"><input type="checkbox" id="pref-hw-render"><span>Hardware-accelerated render / encode preference</span></label>
+        </fieldset>
+        <fieldset class="pref-group">
+          <legend>Scale</legend>
+          <label class="pref-row pref-check"><input type="checkbox" id="pref-reduced-scale"><span>Reduced-scale playback in the preview stage</span></label>
+          <label class="pref-row"><span>Decode scale</span>
+            <select id="pref-decode-scale">
+              <option value="100">100% (full resolution)</option>
+              <option value="75">75%</option>
+              <option value="50">50%</option>
+              <option value="25">25%</option>
+            </select>
+          </label>
+        </fieldset>
+        <fieldset class="pref-group">
+          <legend>Logging</legend>
+          <label class="pref-row pref-check"><input type="checkbox" id="pref-log-transfer"><span>Log transfer and export activity in the status strip</span></label>
+        </fieldset>
+      </div>
+
+      <div class="pref-panel" data-pref-panel="audio" id="pref-panel-audio" role="tabpanel" aria-labelledby="pref-tab-audio" hidden>
+        <fieldset class="pref-group">
+          <legend>Audio output</legend>
+          <label class="pref-row pref-check"><input type="checkbox" id="pref-external-audio-lock"><span>External audio lock (lock transport mute and volume)</span></label>
+          <label class="pref-row"><span>Dynamic range compression</span>
+            <select id="pref-drc-mode">
+              <option value="off">Off</option>
+              <option value="light">Light</option>
+              <option value="standard">Standard</option>
+              <option value="heavy">Heavy</option>
+            </select>
+          </label>
+          <label class="pref-row"><span>DRC cut (dB)</span>
+            <span class="pref-range"><input type="range" id="pref-drc-cut" min="0" max="18" step="1" value="0"><output id="pref-drc-cut-out">0 dB</output></span>
+          </label>
+          <label class="pref-row"><span>DRC boost (dB)</span>
+            <span class="pref-range"><input type="range" id="pref-drc-boost" min="0" max="18" step="1" value="0"><output id="pref-drc-boost-out">0 dB</output></span>
+          </label>
+          <p class="pref-note">DRC cut/boost trims the WebAudio gain stage attached to the media element; the mode adds a small fixed make-up gain. The external audio lock keeps the transport at 100% and disables Mute.</p>
+        </fieldset>
+      </div>
+
       <footer class="dialog-actions">
         <button type="button" class="btn btn-ghost" id="pref-cancel">Cancel</button>
         <button type="submit" class="btn btn-primary" id="pref-save">Save preferences</button>
       </footer>
     </form>
+  </dialog>
+
+  <!-- New Test Signal dialog (Video / Audio / Duration) -->
+  <dialog class="dialog dialog-wide" id="signal-dialog" aria-labelledby="signal-title">
+    <form method="dialog" class="dialog-form" id="signal-form" autocomplete="off">
+      <header class="dialog-head">
+        <h3 id="signal-title">New Test Signal</h3>
+        <p>Render a deterministic test signal natively, then encode it to MP4/MOV or MPEG-TS through the local FFmpeg bridge; WAV is written without FFmpeg.</p>
+      </header>
+      <div class="signal-output-row">
+        <label class="pref-col" for="signal-output"><span>Output file</span>
+          <input id="signal-output" type="text" spellcheck="false" autocomplete="off" placeholder="testsignal.mp4">
+        </label>
+        <label class="pref-col pref-col-sm" for="signal-container"><span>Container</span>
+          <select id="signal-container">
+            <option value="mp4">MP4 / MOV (H.264 + AAC)</option>
+            <option value="ts">MPEG-TS (H.264 + AAC)</option>
+            <option value="wav">WAV (audio only, PCM)</option>
+          </select>
+        </label>
+      </div>
+
+      <section class="signal-section" data-signal-section="video">
+        <button type="button" class="signal-section-head" data-signal-toggle="video" aria-expanded="true">
+          <svg class="icon section-caret" aria-hidden="true"><use href="#i-chevron"/></svg><h4>Video</h4>
+        </button>
+        <div class="signal-section-body" id="signal-video-body">
+          <div class="signal-grid">
+            <label class="pref-col" for="signal-res-preset"><span>Resolution preset</span>
+              <select id="signal-res-preset">
+                <option value="1920x1080">1920 × 1080</option>
+                <option value="1280x720" selected>1280 × 720</option>
+                <option value="720x576">720 × 576 (PAL)</option>
+                <option value="720x480">720 × 480 (NTSC)</option>
+                <option value="640x360">640 × 360</option>
+                <option value="320x180">320 × 180</option>
+                <option value="custom">Custom…</option>
+              </select>
+            </label>
+            <label class="pref-col pref-col-sm" for="signal-width"><span>Width</span>
+              <input id="signal-width" type="number" min="16" max="7680" step="2" value="1280" inputmode="numeric">
+            </label>
+            <label class="pref-col pref-col-sm" for="signal-height"><span>Height</span>
+              <input id="signal-height" type="number" min="16" max="4320" step="2" value="720" inputmode="numeric">
+            </label>
+            <label class="pref-col" for="signal-fps"><span>Frame rate</span>
+              <select id="signal-fps">
+                <option value="23.976">23.976 fps</option>
+                <option value="24">24 fps</option>
+                <option value="25" selected>25 fps</option>
+                <option value="29.97">29.97 fps</option>
+                <option value="30">30 fps</option>
+                <option value="50">50 fps</option>
+                <option value="59.94">59.94 fps</option>
+                <option value="60">60 fps</option>
+              </select>
+            </label>
+            <label class="pref-col" for="signal-pixfmt"><span>Pixel format</span>
+              <select id="signal-pixfmt">
+                <option value="yuv420p" selected>yuv420p (4:2:0)</option>
+                <option value="yuv422p">yuv422p (4:2:2)</option>
+                <option value="yuv444p">yuv444p (4:4:4)</option>
+              </select>
+            </label>
+            <label class="pref-col" for="signal-field"><span>Field order</span>
+              <select id="signal-field">
+                <option value="progressive" selected>Progressive</option>
+                <option value="tff">Interlaced · Top field first (TFF)</option>
+                <option value="bff">Interlaced · Bottom field first (BFF)</option>
+              </select>
+            </label>
+            <label class="pref-col" for="signal-par"><span>Pixel aspect ratio (h:v)</span>
+              <input id="signal-par" type="text" value="1:1" spellcheck="false" autocomplete="off" placeholder="1:1">
+            </label>
+            <label class="pref-col" for="signal-colorspace"><span>Color space</span>
+              <select id="signal-colorspace">
+                <option value="bt709" selected>BT.709</option>
+                <option value="bt601">BT.601</option>
+                <option value="bt2020">BT.2020</option>
+              </select>
+            </label>
+            <label class="pref-col" for="signal-range"><span>Range</span>
+              <select id="signal-range">
+                <option value="limited" selected>Limited (TV / video)</option>
+                <option value="full">Full (PC / data)</option>
+              </select>
+            </label>
+            <label class="pref-col" for="signal-transfer"><span>Transfer</span>
+              <select id="signal-transfer">
+                <option value="bt709" selected>BT.709 (SDR)</option>
+                <option value="srgb">sRGB</option>
+                <option value="smpte2084">SMPTE ST 2084 (PQ)</option>
+                <option value="arib-std-b67">ARIB STD-B67 (HLG)</option>
+              </select>
+            </label>
+            <label class="pref-col" for="signal-pattern"><span>Base pattern</span>
+              <select id="signal-pattern">
+                <option value="bars" selected>Color bars</option>
+                <option value="gradient">Gradient</option>
+                <option value="checker">Checkerboard</option>
+                <option value="solid">Solid matte</option>
+              </select>
+            </label>
+            <label class="pref-col pref-col-sm" for="signal-matte"><span>Matte color</span>
+              <input id="signal-matte" type="color" value="#101820">
+            </label>
+            <label class="pref-col" for="signal-burnin"><span>Burn-in text (optional)</span>
+              <input id="signal-burnin" type="text" maxlength="32" spellcheck="false" autocomplete="off" placeholder="OPENSIGHT">
+            </label>
+          </div>
+          <fieldset class="signal-overlays">
+            <legend>Overlays</legend>
+            <label class="pref-check-inline"><input type="checkbox" id="signal-overlay-frame_counter" value="frame_counter" checked><span>Frame counter</span></label>
+            <label class="pref-check-inline"><input type="checkbox" id="signal-overlay-moving_rectangle" value="moving_rectangle" checked><span>Moving rectangle</span></label>
+            <label class="pref-check-inline"><input type="checkbox" id="signal-overlay-noise" value="noise"><span>Noise</span></label>
+            <label class="pref-check-inline"><input type="checkbox" id="signal-overlay-random_rectangles" value="random_rectangles"><span>Random rectangles</span></label>
+            <label class="pref-check-inline"><input type="checkbox" id="signal-overlay-picture_properties" value="picture_properties" checked><span>Picture properties</span></label>
+            <label class="pref-check-inline"><input type="checkbox" id="signal-overlay-timecode" value="timecode" checked><span>Timecode text</span></label>
+          </fieldset>
+        </div>
+      </section>
+
+      <section class="signal-section" data-signal-section="audio">
+        <button type="button" class="signal-section-head" data-signal-toggle="audio" aria-expanded="true">
+          <svg class="icon section-caret" aria-hidden="true"><use href="#i-chevron"/></svg><h4>Audio</h4>
+        </button>
+        <div class="signal-section-body" id="signal-audio-body">
+          <div class="signal-grid">
+            <label class="pref-check-inline signal-audio-include"><input type="checkbox" id="signal-audio-include" checked><span>Include audio track</span></label>
+            <label class="pref-col" for="signal-audio-rate"><span>Sample rate</span>
+              <select id="signal-audio-rate">
+                <option value="8000">8000 Hz</option>
+                <option value="16000">16000 Hz</option>
+                <option value="22050">22050 Hz</option>
+                <option value="32000">32000 Hz</option>
+                <option value="44100">44100 Hz</option>
+                <option value="48000" selected>48000 Hz</option>
+                <option value="96000">96000 Hz</option>
+              </select>
+            </label>
+            <label class="pref-col" for="signal-audio-format"><span>Format</span>
+              <select id="signal-audio-format">
+                <option value="pcm_s16le" selected>16-bit PCM</option>
+                <option value="pcm_s24le">24-bit PCM</option>
+                <option value="pcm_f32le">32-bit float</option>
+              </select>
+            </label>
+            <label class="pref-col pref-col-sm" for="signal-audio-channels"><span>Channels</span>
+              <select id="signal-audio-channels">
+                <option value="1">1 (Mono)</option>
+                <option value="2" selected>2 (Stereo)</option>
+                <option value="4">4</option>
+                <option value="6">6</option>
+                <option value="8">8</option>
+              </select>
+            </label>
+            <label class="pref-col" for="signal-audio-content"><span>Content</span>
+              <select id="signal-audio-content">
+                <option value="tone" selected>Tone (sine)</option>
+                <option value="sweep">Frequency sweep</option>
+                <option value="noise">White noise</option>
+                <option value="silence">Silence</option>
+              </select>
+            </label>
+            <label class="pref-col" for="signal-audio-tone"><span>Tone frequency (Hz)</span>
+              <input id="signal-audio-tone" type="number" min="20" max="20000" step="1" value="1000" inputmode="decimal">
+            </label>
+            <label class="pref-col" for="signal-audio-atten"><span>Attenuation (dB)</span>
+              <input id="signal-audio-atten" type="number" min="0" max="60" step="0.5" value="6" inputmode="decimal">
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <section class="signal-section" data-signal-section="duration">
+        <button type="button" class="signal-section-head" data-signal-toggle="duration" aria-expanded="true">
+          <svg class="icon section-caret" aria-hidden="true"><use href="#i-chevron"/></svg><h4>Duration</h4>
+        </button>
+        <div class="signal-section-body" id="signal-duration-body">
+          <div class="signal-duration-grid">
+            <label class="pref-col pref-col-sm" for="signal-hours"><span>Hours</span><input id="signal-hours" type="number" min="0" max="23" step="1" value="0" inputmode="numeric"></label>
+            <label class="pref-col pref-col-sm" for="signal-minutes"><span>Minutes</span><input id="signal-minutes" type="number" min="0" max="59" step="1" value="0" inputmode="numeric"></label>
+            <label class="pref-col pref-col-sm" for="signal-seconds"><span>Seconds</span><input id="signal-seconds" type="number" min="0" max="59" step="1" value="1" inputmode="numeric"></label>
+            <label class="pref-col pref-col-sm" for="signal-frames"><span>Frames</span><input id="signal-frames" type="number" min="0" max="999" step="1" value="0" inputmode="numeric"></label>
+          </div>
+        </div>
+      </section>
+
+      <div class="banner is-error" id="signal-error" role="alert" hidden></div>
+      <p class="signal-validation" id="signal-validation" role="status">—</p>
+      <footer class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="signal-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="signal-ok">OK</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Export Details confirmation modal -->
+  <dialog class="dialog dialog-wide" id="export-details-dialog" aria-labelledby="export-details-title">
+    <div class="dialog-form">
+      <header class="dialog-head">
+        <h3 id="export-details-title">Export Details</h3>
+        <p id="export-details-question">Export with the following parameters?</p>
+      </header>
+      <div class="export-confirm-rows" id="export-confirm-rows"></div>
+      <p class="export-args-preview" id="export-confirm-args"></p>
+      <div class="banner is-error" id="export-details-error" role="alert" hidden></div>
+      <footer class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="export-details-cancel">Cancel</button>
+        <button type="button" class="btn btn-primary" id="export-details-confirm">Export</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Export Progress window/drawer -->
+  <dialog class="dialog dialog-wide" id="export-progress-dialog" aria-labelledby="export-progress-title">
+    <div class="dialog-form">
+      <header class="dialog-head">
+        <h3 id="export-progress-title">Export Progress</h3>
+        <p>Recent exports with progress, Cancel, Reveal and Clear. Rows mirror the jobs in the Export dock.</p>
+      </header>
+      <div class="export-progress-list" id="export-progress-list"></div>
+      <footer class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="export-progress-close">Close</button>
+        <button type="button" class="btn btn-ghost" id="export-progress-clear">Clear</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- Add Metadata dialog -->
+  <dialog class="dialog" id="add-metadata-dialog" aria-labelledby="add-metadata-title">
+    <form method="dialog" class="dialog-form" id="add-metadata-form" autocomplete="off">
+      <header class="dialog-head">
+        <h3 id="add-metadata-title">Add Metadata</h3>
+        <p>Adds a session metadata entry to Container ▸ Metadata. The entry is kept in the GUI session and is not written into the media file.</p>
+      </header>
+      <label class="pref-col" for="add-metadata-name"><span>Name</span>
+        <input id="add-metadata-name" type="text" maxlength="80" spellcheck="false" autocomplete="off" placeholder="e.g. Camera Operator">
+      </label>
+      <label class="pref-col" for="add-metadata-key"><span>Raw Key (optional)</span>
+        <input id="add-metadata-key" type="text" maxlength="120" spellcheck="false" autocomplete="off" placeholder="camera_operator">
+      </label>
+      <label class="pref-col" for="add-metadata-value"><span>Value</span>
+        <input id="add-metadata-value" type="text" maxlength="500" spellcheck="false" autocomplete="off" placeholder="Value">
+      </label>
+      <div class="banner is-error" id="add-metadata-error" role="alert" hidden></div>
+      <footer class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="add-metadata-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="add-metadata-add">Add</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- Support Information dialog -->
+  <dialog class="dialog dialog-wide" id="support-dialog" aria-labelledby="support-title">
+    <div class="dialog-form">
+      <header class="dialog-head">
+        <h3 id="support-title">Support Information</h3>
+        <p>Gathers the current document metadata, analysis findings and session state into a local report. Nothing is uploaded.</p>
+      </header>
+      <label class="pref-col" for="support-case"><span>Case Number</span>
+        <input id="support-case" type="text" maxlength="64" spellcheck="false" autocomplete="off" placeholder="Optional case number">
+      </label>
+      <div class="pref-row pref-row-actions">
+        <button type="button" class="btn btn-primary btn-sm" id="support-reveal">Reveal</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="support-copy">Copy</button>
+        <span class="support-status" id="support-status" role="status"></span>
+      </div>
+      <pre class="support-output" id="support-output" hidden></pre>
+      <footer class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="support-close">Close</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <!-- iTunes Store Package Metadata dialog -->
+  <dialog class="dialog dialog-wide" id="itunes-metadata-dialog" aria-labelledby="itunes-metadata-title">
+    <form method="dialog" class="dialog-form" id="itunes-metadata-form" autocomplete="off">
+      <header class="dialog-head">
+        <h3 id="itunes-metadata-title">iTunes Store Package Metadata</h3>
+        <p>Package fields for the local validator and package builder. Continue validates the metadata (and the open document when available).</p>
+      </header>
+      <div class="itunes-grid">
+        <label class="pref-col" for="itunes-package-name"><span>Package name</span><input id="itunes-package-name" type="text" value="OpenSight_Package" spellcheck="false"></label>
+        <label class="pref-col" for="itunes-provider"><span>Provider name</span><input id="itunes-provider" type="text" placeholder="Partner Label" spellcheck="false"></label>
+        <label class="pref-col" for="itunes-locale"><span>Locale</span><input id="itunes-locale" type="text" value="en-US" spellcheck="false"></label>
+        <label class="pref-col" for="itunes-title"><span>Title</span><input id="itunes-title" type="text" placeholder="Optional title" spellcheck="false"></label>
+        <label class="pref-col" for="itunes-title-locale"><span>Title locale</span><input id="itunes-title-locale" type="text" value="en-US" spellcheck="false"></label>
+        <label class="pref-col" for="itunes-vendor-id"><span>Vendor ID</span><input id="itunes-vendor-id" type="text" placeholder="Optional vendor id" spellcheck="false"></label>
+        <label class="pref-col" for="itunes-asset-type"><span>Asset Type</span>
+          <select id="itunes-asset-type"><option value="Feature" selected>Feature</option><option value="Preview">Preview</option></select>
+        </label>
+        <label class="pref-col" for="itunes-territory"><span>Preview Territory</span><input id="itunes-territory" type="text" value="Worldwide (WW)" spellcheck="false"></label>
+        <label class="pref-col" for="itunes-metadata-lang"><span>Metadata Language</span><input id="itunes-metadata-lang" type="text" value="en-US" spellcheck="false"></label>
+        <label class="pref-col" for="itunes-primary-locale"><span>Primary Asset Locale</span><input id="itunes-primary-locale" type="text" value="en-US" spellcheck="false"></label>
+        <label class="pref-col" for="itunes-primary-name"><span>Primary Asset Name</span><input id="itunes-primary-name" type="text" value="primary.mov" spellcheck="false"></label>
+        <label class="pref-col" for="itunes-profile"><span>Profile (9 profiles)</span>
+          <select id="itunes-profile">
+            <option value="0">Music Video (NTSC)</option>
+            <option value="1">Music Video (PAL)</option>
+            <option value="2">Music Video (HD)</option>
+            <option value="3">Television (NTSC)</option>
+            <option value="4">Television (PAL)</option>
+            <option value="5">Television (HD)</option>
+            <option value="6">Film (NTSC)</option>
+            <option value="7">Film (PAL)</option>
+            <option value="8" selected>Film (HD)</option>
+          </select>
+        </label>
+        <label class="pref-col" for="itunes-asset-path"><span>Primary asset file</span><input id="itunes-asset-path" type="text" placeholder="Path to the media file to package" spellcheck="false"></label>
+        <label class="pref-col" for="itunes-timecode-format"><span>Timecode format</span>
+          <select id="itunes-timecode-format">
+            <option value="30nondrop" selected>30 fps non-drop</option>
+            <option value="29.97drop">29.97 fps drop-frame</option>
+            <option value="24nondrop">24 fps non-drop</option>
+            <option value="25nondrop">25 fps non-drop</option>
+          </select>
+        </label>
+        <label class="pref-col" for="itunes-out-dir"><span>Output folder</span><input id="itunes-out-dir" type="text" placeholder="Default: ./itunes" spellcheck="false"></label>
+      </div>
+      <div class="banner is-error" id="itunes-metadata-error" role="alert" hidden></div>
+      <footer class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="itunes-metadata-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="itunes-metadata-continue">Continue</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <!-- iTunes Store Package Validation dialog -->
+  <dialog class="dialog dialog-wide" id="itunes-validation-dialog" aria-labelledby="itunes-validation-title">
+    <div class="dialog-form">
+      <header class="dialog-head">
+        <h3 id="itunes-validation-title">iTunes Store Package Validation</h3>
+        <p id="itunes-validation-summary">Run validation to see profile rule results.</p>
+      </header>
+      <label class="pref-col pref-col-inline" for="itunes-validation-profile"><span>Profile</span>
+        <select id="itunes-validation-profile">
+          <option value="0">Music Video (NTSC)</option>
+          <option value="1">Music Video (PAL)</option>
+          <option value="2">Music Video (HD)</option>
+          <option value="3">Television (NTSC)</option>
+          <option value="4">Television (PAL)</option>
+          <option value="5">Television (HD)</option>
+          <option value="6">Film (NTSC)</option>
+          <option value="7">Film (PAL)</option>
+          <option value="8" selected>Film (HD)</option>
+        </select>
+      </label>
+      <div id="itunes-errors-table"></div>
+      <div class="banner is-error" id="itunes-validation-error" role="alert" hidden></div>
+      <pre class="support-output" id="itunes-build-result" hidden></pre>
+      <footer class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="itunes-validation-cancel">Cancel</button>
+        <button type="button" class="btn btn-ghost" id="itunes-validation-revalidate">Re-validate</button>
+        <button type="button" class="btn btn-primary" id="itunes-validation-continue" disabled>Build Package</button>
+      </footer>
+    </div>
   </dialog>
 
   <!-- Status strip / toast: menu command replies land here. -->

@@ -140,6 +140,22 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+/// Empty session-edit document returned by `/api/state` as `"edits"`.
+pub fn default_edits() -> Value {
+    json!({
+        "clean_aperture": Value::Null,
+        "pixel_aspect_ratio": Value::Null,
+        "color": {},
+        "video_language": Value::Null,
+        "audio": {},
+        "subtitle": {},
+        "trim": {},
+        "chapters": [],
+        "flags": [],
+        "metadata": [],
+    })
+}
+
 struct Loaded {
     path: String,
     inspect: Value,
@@ -150,6 +166,7 @@ struct Loaded {
 pub struct UiState {
     engine: Engine,
     loaded: Option<Loaded>,
+    edits: Value,
 }
 
 impl Default for UiState {
@@ -160,7 +177,7 @@ impl Default for UiState {
 
 impl UiState {
     pub fn new() -> Self {
-        Self { engine: Engine::new(), loaded: None }
+        Self { engine: Engine::new(), loaded: None, edits: default_edits() }
     }
 
     pub fn engine(&self) -> &Engine {
@@ -207,6 +224,7 @@ impl UiState {
         let analysis = analysis_report(path, &bytes);
         // The Engine console operates on the same document the inspector shows.
         self.engine.set_document(Engine::document_from_bytes(path, &bytes));
+        self.edits = default_edits();
         let mut payload = inspect.clone();
         payload["analysis"] = analysis.clone();
         self.loaded = Some(Loaded { path: path.to_string(), inspect, analysis });
@@ -225,6 +243,7 @@ impl UiState {
                 "document": l.inspect.clone(),
                 "analysis": l.analysis.clone(),
                 "engine": engine,
+                "edits": self.edits.clone(),
             }),
             None => json!({
                 "product": PRODUCT,
@@ -233,6 +252,7 @@ impl UiState {
                 "document": Value::Null,
                 "analysis": Value::Null,
                 "engine": engine,
+                "edits": self.edits.clone(),
             }),
         }
     }
@@ -344,6 +364,26 @@ impl UiState {
             "/api/itunes/build" => match method.as_str() {
                 "POST" => Self::api_itunes_build(&req.body),
                 _ => method_not_allowed("POST"),
+            },
+            "/api/itunes/rules" => match method.as_str() {
+                "GET" => Response::json(200, crate::itunes::rules_catalog()),
+                _ => method_not_allowed("GET"),
+            },
+            "/api/test-signal" => match method.as_str() {
+                "POST" => Self::api_test_signal(&req.body),
+                _ => method_not_allowed("POST"),
+            },
+            "/api/document/edit" => match method.as_str() {
+                "POST" => self.api_document_edit(&req.body),
+                _ => method_not_allowed("POST"),
+            },
+            "/api/reveal" => match method.as_str() {
+                "POST" => Self::api_reveal(&req.body),
+                _ => method_not_allowed("POST"),
+            },
+            "/api/watch" => match method.as_str() {
+                "GET" => Self::api_watch(query),
+                _ => method_not_allowed("GET"),
             },
             "/api/conflicts/schema" => match method.as_str() {
                 "GET" => Response::json(200, crate::analysis::conflict_schema_json()),
@@ -810,11 +850,572 @@ impl UiState {
         api_result(result)
     }
 
+    /// `POST /api/test-signal` — validate a test-signal spec, render frames/audio and
+    /// write an MP4/MOV, MPEG-TS or PCM WAV output file.
+    fn api_test_signal(body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            crate::signal::generate(&v).map_err(|e| ApiError::new(e.status(), e.message().to_string()))
+        })();
+        api_result(result)
+    }
+
+    /// `GET /api/watch?path=<file>` — cheap stat probe used by the growing-file
+    /// watch preference; returns size and modification time without reading media.
+    fn api_watch(query: &str) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let params = parse_query(query);
+            let path = params
+                .iter()
+                .find(|(k, _)| k == "path")
+                .map(|(_, v)| v.trim())
+                .ok_or_else(|| ApiError::bad_request("missing \"path\" query parameter"))?;
+            if path.is_empty() {
+                return Err(ApiError::bad_request("path must not be empty"));
+            }
+            if path.contains('\0') {
+                return Err(ApiError::bad_request("path must not contain NUL bytes"));
+            }
+            let meta = std::fs::metadata(path)
+                .map_err(|e| ApiError::new(404, format!("cannot read {path}: {e}")))?;
+            if !meta.is_file() {
+                return Err(ApiError::new(404, format!("not a file: {path}")));
+            }
+            let modified_unix = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            Ok(json!({
+                "kind": "file watch",
+                "path": path,
+                "exists": true,
+                "size": meta.len(),
+                "modified_unix": modified_unix,
+            }))
+        })();
+        api_result(result)
+    }
+
+    /// `POST /api/reveal` `{"path": "...", "dry_run"?: true}` — reveal a finished
+    /// export in the OS file manager (`explorer /select`, `open -R`, `xdg-open`).
+    fn api_reveal(body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            let path = v
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad_request("missing or empty \"path\""))?;
+            if path.contains('\0') {
+                return Err(ApiError::bad_request("path must not contain NUL bytes"));
+            }
+            let dry_run = v.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+            let meta = std::fs::metadata(path)
+                .map_err(|e| ApiError::new(404, format!("cannot read {path}: {e}")))?;
+            if !meta.is_file() {
+                return Err(ApiError::new(404, format!("not a file: {path}")));
+            }
+            let parent = Path::new(path)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| ".".to_string());
+            let (program, args): (&str, Vec<String>) = if cfg!(target_os = "windows") {
+                ("explorer.exe", vec![format!("/select,\"{path}\"")])
+            } else if cfg!(target_os = "macos") {
+                ("open", vec!["-R".to_string(), path.to_string()])
+            } else {
+                ("xdg-open", vec![parent.clone()])
+            };
+            if dry_run {
+                return Ok(json!({
+                    "kind": "reveal",
+                    "path": path,
+                    "directory": parent,
+                    "dry_run": true,
+                    "program": program,
+                    "args": args,
+                    "revealed": false,
+                }));
+            }
+            let mut cmd = std::process::Command::new(program);
+            cmd.args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            cmd.spawn()
+                .map_err(|e| ApiError::new(422, format!("cannot launch {program}: {e}")))?;
+            Ok(json!({
+                "kind": "reveal",
+                "path": path,
+                "directory": parent,
+                "dry_run": false,
+                "program": program,
+                "args": args,
+                "revealed": true,
+            }))
+        })();
+        api_result(result)
+    }
+
+    /// `POST /api/document/edit` — validate and apply one session document edit
+    /// (crop/resize through the Engine, plus clean aperture, PAR, colour values,
+    /// audio mute/solo/language, subtitle fields, trim, chapters, flags and
+    /// user metadata kept in the GUI session state).
+    fn api_document_edit(&mut self, body: &[u8]) -> Response {
+        let result = (|| -> Result<Value, ApiError> {
+            let v = parse_json_object(body)?;
+            let field = v
+                .get("field")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ApiError::bad_request("missing or non-string \"field\""))?
+                .to_string();
+            if self.loaded.is_none() {
+                return Err(ApiError::bad_request("no document open"));
+            }
+            let mut edits = self.edits.clone();
+            match field.as_str() {
+                "reset" => {
+                    edits = default_edits();
+                }
+                "crop" => {
+                    let obj = v.get("value").and_then(Value::as_object);
+                    let arr = v.get("value").and_then(Value::as_array);
+                    let nums: Vec<u64> = if let Some(o) = obj {
+                        ["left", "top", "right", "bottom"]
+                            .iter()
+                            .map(|k| edit_u32(o.get(*k)).ok_or_else(|| ApiError::bad_request(format!("crop.{k} must be a whole number"))))
+                            .collect::<Result<Vec<_>, _>>()?
+                            .into_iter()
+                            .map(|n| n as u64)
+                            .collect()
+                    } else if let Some(a) = arr {
+                        if a.len() != 4 {
+                            return Err(ApiError::bad_request("crop array must contain [left, top, right, bottom]"));
+                        }
+                        a.iter()
+                            .map(|x| x.as_u64().ok_or_else(|| ApiError::bad_request("crop values must be whole numbers")))
+                            .collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        return Err(ApiError::bad_request("crop value must be {left, top, right, bottom}"));
+                    };
+                    if nums.iter().any(|n| *n > 65_535) {
+                        return Err(ApiError::bad_request("crop values must be 65535 or less"));
+                    }
+                    let (enc_w, enc_h) = self
+                        .engine
+                        .document()
+                        .map(|d| (d.video.encoded_width, d.video.encoded_height))
+                        .unwrap_or((1920, 1080));
+                    if nums[0] + nums[2] >= enc_w as u64 || nums[1] + nums[3] >= enc_h as u64 {
+                        return Err(ApiError::bad_request(format!(
+                            "crop must leave a positive area inside {enc_w}x{enc_h}"
+                        )));
+                    }
+                    self.engine.handle_text(&format!("video crop {} {} {} {}", nums[0], nums[1], nums[2], nums[3]));
+                }
+                "resize" => {
+                    let value = v
+                        .get("value")
+                        .and_then(Value::as_object)
+                        .ok_or_else(|| ApiError::bad_request("resize value must be {width, height}"))?;
+                    let w = edit_u32(value.get("width")).ok_or_else(|| ApiError::bad_request("resize.width must be a whole number"))?;
+                    let h = edit_u32(value.get("height")).ok_or_else(|| ApiError::bad_request("resize.height must be a whole number"))?;
+                    if w == 0 || h == 0 || w > 16_384 || h > 16_384 {
+                        return Err(ApiError::bad_request("resize width and height must be between 1 and 16384"));
+                    }
+                    self.engine.handle_text(&format!("video size {w} {h}"));
+                }
+                "clean_aperture" => {
+                    if v.get("value").map_or(true, Value::is_null) {
+                        edits["clean_aperture"] = Value::Null;
+                    } else {
+                        let o = v
+                            .get("value")
+                            .and_then(Value::as_object)
+                            .ok_or_else(|| ApiError::bad_request("clean_aperture value must be {left, top, right, bottom} or null"))?;
+                        let mut out = serde_json::Map::new();
+                        for k in ["left", "top", "right", "bottom"] {
+                            let n = edit_u32(o.get(k)).filter(|n| *n <= 16_384).ok_or_else(|| {
+                                ApiError::bad_request(format!("clean_aperture.{k} must be a whole number between 0 and 16384"))
+                            })?;
+                            out.insert(k.to_string(), json!(n));
+                        }
+                        let (l, t, r, b) = (
+                            out["left"].as_u64().unwrap_or(0),
+                            out["top"].as_u64().unwrap_or(0),
+                            out["right"].as_u64().unwrap_or(0),
+                            out["bottom"].as_u64().unwrap_or(0),
+                        );
+                        if l + r >= 16_384 || t + b >= 16_384 {
+                            return Err(ApiError::bad_request("clean aperture must leave a positive area"));
+                        }
+                        edits["clean_aperture"] = Value::Object(out);
+                    }
+                }
+                "pixel_aspect_ratio" => {
+                    let value = v.get("value");
+                    if value.map_or(true, Value::is_null) {
+                        edits["pixel_aspect_ratio"] = Value::Null;
+                    } else {
+                        let (h, vv) = match value {
+                            Some(Value::Object(o)) => {
+                                let h = edit_u32(o.get("h")).filter(|n| (1..=1000).contains(n));
+                                let vv = edit_u32(o.get("v")).filter(|n| (1..=1000).contains(n));
+                                match (h, vv) {
+                                    (Some(h), Some(vv)) => (h, vv),
+                                    _ => return Err(ApiError::bad_request("pixel_aspect_ratio h and v must be whole numbers between 1 and 1000")),
+                                }
+                            }
+                            Some(Value::String(s)) => {
+                                let (a, b) = s
+                                    .split_once(':')
+                                    .or_else(|| s.split_once('/'))
+                                    .ok_or_else(|| ApiError::bad_request("pixel_aspect_ratio must look like \"16:11\""))?;
+                                let h: u32 = a.trim().parse().ok().filter(|n| (1..=1000).contains(n))
+                                    .ok_or_else(|| ApiError::bad_request("pixel_aspect_ratio numerator must be 1..1000"))?;
+                                let vv: u32 = b.trim().parse().ok().filter(|n| (1..=1000).contains(n))
+                                    .ok_or_else(|| ApiError::bad_request("pixel_aspect_ratio denominator must be 1..1000"))?;
+                                (h, vv)
+                            }
+                            _ => return Err(ApiError::bad_request("pixel_aspect_ratio value must be {h, v}, \"h:v\" or null")),
+                        };
+                        edits["pixel_aspect_ratio"] = json!({"h": h, "v": vv, "label": format!("{h}:{vv}")});
+                    }
+                }
+                "color" => {
+                    let o = v
+                        .get("value")
+                        .and_then(Value::as_object)
+                        .ok_or_else(|| ApiError::bad_request("color value must be an object"))?;
+                    if !edits["color"].is_object() {
+                        edits["color"] = json!({});
+                    }
+                    let color = edits["color"].as_object_mut().unwrap();
+                    for (key, allowed) in [
+                        ("primaries", &["bt709", "bt601", "bt2020", "smpte240m", "generic_film", "dci_p3"][..]),
+                        ("matrix", &["bt709", "bt601", "bt2020nc", "bt2020c", "rgb", "smpte240m"][..]),
+                        ("transfer", &["bt709", "srgb", "smpte2084", "arib-std-b67", "smpte170m"][..]),
+                        ("range", &["limited", "full"][..]),
+                    ] {
+                        let Some(raw) = o.get(key) else { continue };
+                        if raw.is_null() || raw.as_str().map(str::trim) == Some("") {
+                            color.remove(key);
+                            continue;
+                        }
+                        let val = raw
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| allowed.contains(s))
+                            .ok_or_else(|| {
+                                ApiError::bad_request(format!("color.{key} must be one of {}", allowed.join(", ")))
+                            })?;
+                        color.insert(key.to_string(), json!(val));
+                    }
+                }
+                "video_language" => {
+                    edits["video_language"] = edit_optional_text(v.get("value"), 32, "video_language")?;
+                }
+                "audio" => {
+                    let index = v
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| ApiError::bad_request("audio index is required"))?;
+                    let count = self.engine.document().map(|d| d.audio.len()).unwrap_or(0);
+                    if index as usize >= count {
+                        return Err(ApiError::bad_request(format!(
+                            "audio index {index} is out of range ({count} audio track(s) available)"
+                        )));
+                    }
+                    let o = v
+                        .get("value")
+                        .and_then(Value::as_object)
+                        .ok_or_else(|| ApiError::bad_request("audio value must be an object"))?;
+                    let key = index.to_string();
+                    if !edits["audio"].is_object() {
+                        edits["audio"] = json!({});
+                    }
+                    let slots = edits["audio"].as_object_mut().unwrap();
+                    let entry = slots.entry(key).or_insert_with(|| json!({"mute": false, "solo": false, "language": null}));
+                    if let Some(b) = o.get("mute") {
+                        let m = b.as_bool().ok_or_else(|| ApiError::bad_request("audio.mute must be a boolean"))?;
+                        entry["mute"] = json!(m);
+                    }
+                    if let Some(b) = o.get("solo") {
+                        let s = b.as_bool().ok_or_else(|| ApiError::bad_request("audio.solo must be a boolean"))?;
+                        entry["solo"] = json!(s);
+                    }
+                    if let Some(lang) = o.get("language") {
+                        if lang.is_null() || lang.as_str() == Some("") {
+                            entry["language"] = Value::Null;
+                        } else {
+                            let s = edit_text(lang, 32, "audio.language")?;
+                            entry["language"] = json!(s);
+                        }
+                    }
+                }
+                "subtitle" => {
+                    let o = v
+                        .get("value")
+                        .and_then(Value::as_object)
+                        .ok_or_else(|| ApiError::bad_request("subtitle value must be an object"))?;
+                    if !edits["subtitle"].is_object() {
+                        edits["subtitle"] = json!({});
+                    }
+                    let sub = edits["subtitle"].as_object_mut().unwrap();
+                    for (key, max) in [("language", 32usize), ("encoding", 32), ("timecode_format", 32)] {
+                        if let Some(raw) = o.get(key) {
+                            if raw.is_null() || raw.as_str() == Some("") {
+                                sub.remove(key);
+                            } else {
+                                let s = edit_text(raw, max, &format!("subtitle.{key}"))?;
+                                sub.insert(key.to_string(), json!(s));
+                            }
+                        }
+                    }
+                    if let Some(raw) = o.get("start_timecode") {
+                        if raw.is_null() || raw.as_str() == Some("") {
+                            sub.remove("start_timecode");
+                        } else {
+                            let s = raw
+                                .as_str()
+                                .map(str::trim)
+                                .ok_or_else(|| ApiError::bad_request("subtitle.start_timecode must be a string"))?;
+                            if !valid_timecode_text(s) {
+                                return Err(ApiError::bad_request(
+                                    "subtitle.start_timecode must look like HH:MM:SS:FF (or MM:SS:FF)",
+                                ));
+                            }
+                            sub.insert("start_timecode".to_string(), json!(s));
+                        }
+                    }
+                }
+                "trim" => {
+                    if v.get("value").map_or(false, Value::is_null) {
+                        edits["trim"] = json!({});
+                    } else {
+                        let o = v
+                            .get("value")
+                            .and_then(Value::as_object)
+                            .ok_or_else(|| ApiError::bad_request("trim value must be an object"))?;
+                        let trim = edits["trim"].as_object_mut().ok_or_else(|| ApiError::bad_request("trim state is corrupt"))?;
+                        for (key, raw) in [("in_ms", o.get("in_ms")), ("out_ms", o.get("out_ms"))] {
+                            let Some(raw) = raw else { continue };
+                            if raw.is_null() || raw.as_str() == Some("") {
+                                trim.remove(key);
+                            } else {
+                                let n = edit_u64(Some(raw))
+                                    .filter(|n| *n <= 86_400_000)
+                                    .ok_or_else(|| ApiError::bad_request(format!("trim.{key} must be milliseconds between 0 and 86400000")))?;
+                                trim.insert(key.to_string(), json!(n));
+                            }
+                        }
+                        if let (Some(a), Some(b)) = (trim.get("in_ms").and_then(Value::as_u64), trim.get("out_ms").and_then(Value::as_u64)) {
+                            if a >= b {
+                                return Err(ApiError::bad_request("trim.in_ms must be less than trim.out_ms"));
+                            }
+                        }
+                    }
+                }
+                "chapter" => {
+                    let action = v.get("action").and_then(Value::as_str).unwrap_or("");
+                    let list = edits["chapters"].as_array_mut().ok_or_else(|| ApiError::bad_request("chapter state is corrupt"))?;
+                    match action {
+                        "add" => {
+                            let o = v
+                                .get("value")
+                                .and_then(Value::as_object)
+                                .ok_or_else(|| ApiError::bad_request("chapter value must be an object"))?;
+                            let title = edit_text(o.get("title").unwrap_or(&Value::Null), 120, "chapter.title")?;
+                            let start_ms = edit_u64(Some(o.get("start_ms").unwrap_or(&Value::Null)))
+                                .filter(|n| *n <= 86_400_000)
+                                .ok_or_else(|| ApiError::bad_request("chapter.start_ms must be milliseconds between 0 and 86400000"))?;
+                            list.push(json!({"id": list.len() + 1, "title": title, "start_ms": start_ms}));
+                        }
+                        "update" => {
+                            let index = v.get("index").and_then(Value::as_u64).map(|n| n as usize)
+                                .ok_or_else(|| ApiError::bad_request("chapter update needs an index"))?;
+                            let item = list.get_mut(index).ok_or_else(|| ApiError::bad_request(format!("chapter index {index} is out of range")))?;
+                            let o = v.get("value").and_then(Value::as_object)
+                                .ok_or_else(|| ApiError::bad_request("chapter value must be an object"))?;
+                            if let Some(t) = o.get("title") {
+                                item["title"] = json!(edit_text(t, 120, "chapter.title")?);
+                            }
+                            if let Some(s) = o.get("start_ms") {
+                                let ms = edit_u64(Some(s)).filter(|n| *n <= 86_400_000)
+                                    .ok_or_else(|| ApiError::bad_request("chapter.start_ms must be milliseconds between 0 and 86400000"))?;
+                                item["start_ms"] = json!(ms);
+                            }
+                        }
+                        "remove" => {
+                            let index = v.get("index").and_then(Value::as_u64).map(|n| n as usize)
+                                .ok_or_else(|| ApiError::bad_request("chapter remove needs an index"))?;
+                            if index >= list.len() {
+                                return Err(ApiError::bad_request(format!("chapter index {index} is out of range")));
+                            }
+                            list.remove(index);
+                        }
+                        _ => return Err(ApiError::bad_request("chapter action must be add, update or remove")),
+                    }
+                }
+                "flag" => {
+                    let action = v.get("action").and_then(Value::as_str).unwrap_or("");
+                    let list = edits["flags"].as_array_mut().ok_or_else(|| ApiError::bad_request("flag state is corrupt"))?;
+                    let parse_flag = |o: &serde_json::Map<String, Value>, existing: Option<&Value>| -> Result<Value, ApiError> {
+                        let existing_title = existing.and_then(|e| e.get("title")).and_then(Value::as_str);
+                        let existing_details = existing.and_then(|e| e.get("details")).and_then(Value::as_str);
+                        let existing_start = existing.and_then(|e| e.get("start_ms")).and_then(Value::as_u64);
+                        let existing_end = existing.and_then(|e| e.get("end_ms")).and_then(Value::as_u64);
+                        let existing_level = existing.and_then(|e| e.get("level")).and_then(Value::as_str);
+                        let title = match o.get("title") {
+                            Some(t) => edit_text(t, 120, "flag.title")?,
+                            None => existing_title
+                                .ok_or_else(|| ApiError::bad_request("flag.title is required"))?
+                                .to_string(),
+                        };
+                        let details = match o.get("details") {
+                            Some(Value::Null) => String::new(),
+                            Some(Value::String(s)) => {
+                                if s.chars().count() > 240 || s.chars().any(|c| c.is_control()) {
+                                    return Err(ApiError::bad_request("flag.details must be 240 characters or fewer"));
+                                }
+                                s.trim().to_string()
+                            }
+                            Some(_) => return Err(ApiError::bad_request("flag.details must be a string")),
+                            None => existing_details.unwrap_or("").to_string(),
+                        };
+                        let start_ms = match o.get("start_ms") {
+                            Some(s) => edit_u64(Some(s)).filter(|n| *n <= 86_400_000)
+                                .ok_or_else(|| ApiError::bad_request("flag.start_ms must be milliseconds between 0 and 86400000"))?,
+                            None => existing_start.ok_or_else(|| ApiError::bad_request("flag.start_ms is required"))?,
+                        };
+                        let end_ms = match o.get("end_ms") {
+                            Some(s) => edit_u64(Some(s)).filter(|n| *n <= 86_400_000)
+                                .ok_or_else(|| ApiError::bad_request("flag.end_ms must be milliseconds between 0 and 86400000"))?,
+                            None => existing_end.ok_or_else(|| ApiError::bad_request("flag.end_ms is required"))?,
+                        };
+                        if end_ms < start_ms {
+                            return Err(ApiError::bad_request("flag.end_ms must be greater than or equal to flag.start_ms"));
+                        }
+                        let level = match o.get("level") {
+                            Some(Value::Null) => "info".to_string(),
+                            Some(Value::String(s)) => {
+                                let s = s.trim();
+                                if !["info", "warning", "error"].contains(&s) {
+                                    return Err(ApiError::bad_request("flag.level must be info, warning or error"));
+                                }
+                                s.to_string()
+                            }
+                            Some(_) => return Err(ApiError::bad_request("flag.level must be a string")),
+                            None => existing_level.unwrap_or("info").to_string(),
+                        };
+                        Ok(json!({"title": title, "details": details, "start_ms": start_ms, "end_ms": end_ms, "level": level}))
+                    };
+                    match action {
+                        "add" => {
+                            let o = v.get("value").and_then(Value::as_object)
+                                .ok_or_else(|| ApiError::bad_request("flag value must be an object"))?;
+                            let flag = parse_flag(o, None)?;
+                            list.push(flag);
+                        }
+                        "update" => {
+                            let index = v.get("index").and_then(Value::as_u64).map(|n| n as usize)
+                                .ok_or_else(|| ApiError::bad_request("flag update needs an index"))?;
+                            let existing = list.get(index).cloned().ok_or_else(|| ApiError::bad_request(format!("flag index {index} is out of range")))?;
+                            let o = v.get("value").and_then(Value::as_object)
+                                .ok_or_else(|| ApiError::bad_request("flag value must be an object"))?;
+                            let flag = parse_flag(o, Some(&existing))?;
+                            list[index] = flag;
+                        }
+                        "remove" => {
+                            let index = v.get("index").and_then(Value::as_u64).map(|n| n as usize)
+                                .ok_or_else(|| ApiError::bad_request("flag remove needs an index"))?;
+                            if index >= list.len() {
+                                return Err(ApiError::bad_request(format!("flag index {index} is out of range")));
+                            }
+                            list.remove(index);
+                        }
+                        _ => return Err(ApiError::bad_request("flag action must be add, update or remove")),
+                    }
+                }
+                "metadata" => {
+                    let action = v.get("action").and_then(Value::as_str).unwrap_or("add");
+                    let list = edits["metadata"].as_array_mut().ok_or_else(|| ApiError::bad_request("metadata state is corrupt"))?;
+                    match action {
+                        "add" => {
+                            let o = v
+                                .get("value")
+                                .and_then(Value::as_object)
+                                .ok_or_else(|| ApiError::bad_request("metadata value must be an object"))?;
+                            let name = edit_text(o.get("name").unwrap_or(&Value::Null), 80, "metadata.name")?;
+                            let key = match o.get("key") {
+                                None | Some(Value::Null) => slug_key(&name),
+                                Some(Value::String(s)) if s.trim().is_empty() => slug_key(&name),
+                                Some(Value::String(s)) => {
+                                    let s = s.trim();
+                                    if s.chars().count() > 120 || s.chars().any(|c| c.is_control()) {
+                                        return Err(ApiError::bad_request("metadata.key must be 120 characters or fewer"));
+                                    }
+                                    s.to_string()
+                                }
+                                Some(_) => return Err(ApiError::bad_request("metadata.key must be a string")),
+                            };
+                            let value = match o.get("value") {
+                                None | Some(Value::Null) => String::new(),
+                                Some(Value::String(s)) => {
+                                    if s.chars().count() > 500 || s.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+                                        return Err(ApiError::bad_request("metadata.value must be 500 characters or fewer"));
+                                    }
+                                    s.trim().to_string()
+                                }
+                                Some(_) => return Err(ApiError::bad_request("metadata.value must be a string")),
+                            };
+                            list.push(json!({"name": name, "key": key, "value": value}));
+                        }
+                        "remove" => {
+                            let index = if let Some(i) = v.get("index").and_then(Value::as_u64) {
+                                i as usize
+                            } else if let Some(name) = v.get("name").and_then(Value::as_str) {
+                                list.iter()
+                                    .position(|m| m.get("name").and_then(Value::as_str) == Some(name))
+                                    .ok_or_else(|| ApiError::bad_request(format!("metadata entry {name:?} not found")))?
+                            } else {
+                                return Err(ApiError::bad_request("metadata remove needs an index or name"));
+                            };
+                            if index >= list.len() {
+                                return Err(ApiError::bad_request(format!("metadata index {index} is out of range")));
+                            }
+                            list.remove(index);
+                        }
+                        _ => return Err(ApiError::bad_request("metadata action must be add or remove")),
+                    }
+                }
+                _ => {
+                    return Err(ApiError::bad_request(format!(
+                        "unknown field {field:?}; use crop, resize, clean_aperture, pixel_aspect_ratio, color, video_language, audio, subtitle, trim, chapter, flag, metadata or reset"
+                    )))
+                }
+            }
+            self.edits = edits;
+            Ok(json!({"kind": "document edit", "field": field, "edits": self.edits}))
+        })();
+        api_result(result)
+    }
+
     /// Keep the inspected-file view aligned with the Engine document: a console
     /// `close window` clears it, and `start server <port> <file>` loads the new file.
     fn sync_after_command(&mut self) {
         match self.engine.document().map(|d| d.path.clone()) {
-            None => self.loaded = None,
+            None => {
+                if self.loaded.is_some() {
+                    self.loaded = None;
+                    self.edits = default_edits();
+                }
+            }
             Some(path) => {
                 let same = self.loaded.as_ref().is_some_and(|l| l.path == path);
                 if !same {
@@ -893,6 +1494,85 @@ fn api_result(result: Result<Value, ApiError>) -> Response {
         Ok(v) => Response::json(200, v),
         Err(e) => Response::error(e.status, e.message),
     }
+}
+
+fn edit_u32(v: Option<&Value>) -> Option<u32> {
+    match v? {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64))
+            .and_then(|n| u32::try_from(n).ok()),
+        Value::String(s) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn edit_u64(v: Option<&Value>) -> Option<u64> {
+    match v? {
+        Value::Number(n) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64)),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn edit_text(v: &Value, max: usize, what: &str) -> Result<String, ApiError> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request(format!("{what} must be a string")))?;
+    let s = s.trim();
+    if s.is_empty() {
+        return Err(ApiError::bad_request(format!("{what} must not be empty")));
+    }
+    if s.chars().count() > max {
+        return Err(ApiError::bad_request(format!("{what} must be {max} characters or fewer")));
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return Err(ApiError::bad_request(format!("{what} must not contain control characters")));
+    }
+    Ok(s.to_string())
+}
+
+fn edit_optional_text(v: Option<&Value>, max: usize, what: &str) -> Result<Value, ApiError> {
+    match v {
+        None | Some(Value::Null) => Ok(Value::Null),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(Value::Null),
+        Some(other) => Ok(json!(edit_text(other, max, what)?)),
+    }
+}
+
+fn valid_timecode_text(s: &str) -> bool {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return false;
+    }
+    if parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    let nums: Vec<u32> = parts.iter().filter_map(|p| p.parse::<u32>().ok()).collect();
+    if nums.len() != parts.len() {
+        return false;
+    }
+    let frames = nums[nums.len() - 1];
+    if frames > 99 {
+        return false;
+    }
+    // Minutes/seconds fields (all but the last) must not exceed 59.
+    nums[..nums.len() - 1].iter().all(|n| *n <= 59)
+}
+
+fn slug_key(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() { "metadata".to_string() } else { trimmed.chars().take(64).collect() }
 }
 
 fn method_not_allowed(allow: &str) -> Response {

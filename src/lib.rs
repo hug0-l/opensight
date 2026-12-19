@@ -11,6 +11,7 @@ pub mod image;
 pub mod inspect;
 pub mod itunes;
 pub mod itunes_build;
+pub mod signal;
 pub mod loudness;
 pub mod asf;
 pub mod mpegps;

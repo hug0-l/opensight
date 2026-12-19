@@ -15,9 +15,52 @@
     exportPreset: 'copy',
     exportDir: '',
     overlays: false,
+    watchGrowing: false,
+    updateAuto: false,
+    lastUpdateCheck: 0,
+    hwDecode: false,
+    hwRender: false,
+    reducedScale: false,
+    decodeScale: 100,
+    logTransfer: false,
+    externalAudioLock: false,
+    drcMode: 'off',
+    drcCut: 0,
+    drcBoost: 0,
   };
+  const DECODE_SCALES = [100, 75, 50, 25];
+  const DRC_MODES = ['off', 'light', 'standard', 'heavy'];
   const PLAYBACK_SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2];
   const EXPORT_PRESETS = ['copy', 'mp4-h264-aac', 'webm-vp9-opus'];
+  const ITUNES_PROFILES = [
+    { tag: 0, name: 'Music Video (NTSC)' },
+    { tag: 1, name: 'Music Video (PAL)' },
+    { tag: 2, name: 'Music Video (HD)' },
+    { tag: 3, name: 'Television (NTSC)' },
+    { tag: 4, name: 'Television (PAL)' },
+    { tag: 5, name: 'Television (HD)' },
+    { tag: 6, name: 'Film (NTSC)' },
+    { tag: 7, name: 'Film (PAL)' },
+    { tag: 8, name: 'Film (HD)' },
+  ];
+  const COLOR_LABELS = {
+    primaries: { bt709: 'BT.709', bt601: 'BT.601', bt2020: 'BT.2020', smpte240m: 'SMPTE 240M', generic_film: 'Generic Film', dci_p3: 'DCI-P3' },
+    matrix: { bt709: 'BT.709', bt601: 'BT.601', bt2020nc: 'BT.2020 non-constant luminance', bt2020c: 'BT.2020 constant luminance', rgb: 'RGB', smpte240m: 'SMPTE 240M' },
+    transfer: { bt709: 'BT.709', srgb: 'sRGB', smpte2084: 'SMPTE ST 2084 (PQ)', 'arib-std-b67': 'ARIB STD-B67 (HLG)', smpte170m: 'SMPTE 170M' },
+    range: { limited: 'Limited', full: 'Full' },
+  };
+  const SIGNAL_FPS = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60];
+  const SIGNAL_PIXFMT = ['yuv420p', 'yuv422p', 'yuv444p'];
+  const SIGNAL_FIELD = ['progressive', 'tff', 'bff'];
+  const SIGNAL_COLOR = ['bt709', 'bt601', 'bt2020'];
+  const SIGNAL_RANGE = ['limited', 'full'];
+  const SIGNAL_TRANSFER = ['bt709', 'srgb', 'smpte2084', 'arib-std-b67'];
+  const SIGNAL_PATTERNS = ['bars', 'gradient', 'checker', 'solid'];
+  const SIGNAL_OVERLAYS = ['frame_counter', 'moving_rectangle', 'noise', 'random_rectangles', 'picture_properties', 'timecode'];
+  const SIGNAL_RATES = [8000, 11025, 16000, 22050, 32000, 44100, 48000, 96000];
+  const SIGNAL_AUDIO_FORMATS = ['pcm_s16le', 'pcm_s24le', 'pcm_f32le'];
+  const SIGNAL_AUDIO_CONTENTS = ['tone', 'sweep', 'silence', 'noise'];
+  const SIGNAL_MAX_SECONDS = 600;
   const VIDEO_EXTS = ['mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'ts', 'm2ts', 'mts', 'ogv', 'mpg', 'mpeg', 'wmv', 'flv'];
   const AUDIO_EXTS = ['mp3', 'wav', 'flac', 'ogg', 'oga', 'm4a', 'aac', 'opus', 'wma'];
   const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'avif'];
@@ -52,9 +95,12 @@
     { id: 'file', label: 'File', items: [
       { label: 'Open File…', action: 'open-file', chord: 'Ctrl+O' },
       { label: 'Open Recent', recent: true },
+      { label: 'New Test Signal…', action: 'new-test-signal', chord: 'Ctrl+N' },
       { group: 'Document' },
       { label: 'Close Window', command: 'close window', chord: 'Ctrl+W' },
       { label: 'Stop Server', command: 'stop server' },
+      { label: 'Add Metadata…', action: 'add-metadata' },
+      { label: 'iTunes Store Package…', action: 'itunes-package' },
       { group: 'Application' },
       { label: 'Preferences…', action: 'preferences', chord: 'Ctrl+,' },
     ] },
@@ -148,11 +194,13 @@
       { label: 'Show Audio Meters', action: 'dock:meters', chord: 'Ctrl+U' },
       { label: 'Show Timecode', action: 'dock:time', chord: 'Ctrl+Alt+T' },
       { label: 'Show Export', action: 'dock:export' },
+      { label: 'Export Progress…', action: 'export-progress' },
       { label: 'Show HDR Calculator', action: 'dock:hdr' },
       { label: 'Show Engine Console', action: 'dock:console' },
     ] },
     { id: 'help', label: 'Help', items: [
       { label: 'Version', command: 'version' },
+      { label: 'Gather Support Information…', action: 'support-info' },
       { label: 'About OpenSight', action: 'about' },
       { label: 'Keyboard Chords', action: 'shortcuts' },
     ] },
@@ -227,6 +275,18 @@
     exportOutputTouched: false,
     timelineMode: 'gop',
     timelineZoom: 1,
+    edits: null,
+    hwaccel: null,
+    hwaccelChecked: false,
+    prefTab: 'general',
+    watchStamp: '',
+    watchBusy: false,
+    chapterEdit: null,
+    flagEdit: null,
+    itunesDraft: null,
+    itunesReport: null,
+    itunesBuild: null,
+    exportConfirm: null,
   };
 
   let openMenuId = null;
@@ -349,6 +409,92 @@
       throw err;
     }
     return data;
+  }
+
+  async function postJson(url, body, signal) {
+    const opts = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    };
+    if (signal) opts.signal = signal;
+    return fetchJson(url, opts);
+  }
+
+  function defaultEdits() {
+    return {
+      clean_aperture: null,
+      pixel_aspect_ratio: null,
+      color: {},
+      video_language: null,
+      audio: {},
+      subtitle: {},
+      trim: {},
+      chapters: [],
+      flags: [],
+      metadata: [],
+    };
+  }
+
+  function currentEdits() {
+    if (!view.edits || typeof view.edits !== 'object') view.edits = defaultEdits();
+    const e = view.edits;
+    if (!e.color || typeof e.color !== 'object') e.color = {};
+    if (!e.audio || typeof e.audio !== 'object') e.audio = {};
+    if (!e.subtitle || typeof e.subtitle !== 'object') e.subtitle = {};
+    if (!e.trim || typeof e.trim !== 'object') e.trim = {};
+    if (!Array.isArray(e.chapters)) e.chapters = [];
+    if (!Array.isArray(e.flags)) e.flags = [];
+    if (!Array.isArray(e.metadata)) e.metadata = [];
+    return e;
+  }
+
+  function audioEdit(index) {
+    const edits = currentEdits();
+    const item = edits.audio[String(index)];
+    return item && typeof item === 'object' ? item : {};
+  }
+
+  function subtitleEdit() {
+    return currentEdits().subtitle || {};
+  }
+
+  function openDialog(id) {
+    const dialog = typeof id === 'string' ? $(id) : id;
+    if (!dialog) return;
+    if (typeof dialog.showModal === 'function') {
+      if (!dialog.open) dialog.showModal();
+    } else {
+      dialog.setAttribute('open', '');
+    }
+  }
+
+  function closeDialog(id) {
+    const dialog = typeof id === 'string' ? $(id) : id;
+    if (!dialog) return;
+    if (typeof dialog.close === 'function') {
+      if (dialog.open) dialog.close();
+    } else {
+      dialog.removeAttribute('open');
+    }
+  }
+
+  function dialogIsOpen(dialog) {
+    return !!(dialog && (dialog.open || dialog.hasAttribute('open')));
+  }
+
+  async function documentEdit(payload, label, onSuccess) {
+    try {
+      const data = await postJson('/api/document/edit', payload);
+      view.edits = data.edits || view.edits;
+      await refreshState();
+      setStatus(label || `Document edit applied (${payload.field})`, 'ok');
+      if (typeof onSuccess === 'function') onSuccess(data);
+      return data;
+    } catch (err) {
+      setStatus(`Edit failed: ${err.message}`, 'error');
+      return null;
+    }
   }
 
   /* -------------------------------------------------------- connection/status */
@@ -694,6 +840,18 @@
     if (PLAYBACK_SPEEDS.includes(speed)) p.speed = speed;
     if (EXPORT_PRESETS.includes(raw.exportPreset)) p.exportPreset = raw.exportPreset;
     if (typeof raw.exportDir === 'string') p.exportDir = raw.exportDir.trim();
+    if (typeof raw.watchGrowing === 'boolean') p.watchGrowing = raw.watchGrowing;
+    if (typeof raw.updateAuto === 'boolean') p.updateAuto = raw.updateAuto;
+    if (isFiniteNumber(raw.lastUpdateCheck) && raw.lastUpdateCheck >= 0) p.lastUpdateCheck = raw.lastUpdateCheck;
+    if (typeof raw.hwDecode === 'boolean') p.hwDecode = raw.hwDecode;
+    if (typeof raw.hwRender === 'boolean') p.hwRender = raw.hwRender;
+    if (typeof raw.reducedScale === 'boolean') p.reducedScale = raw.reducedScale;
+    if (DECODE_SCALES.includes(Number(raw.decodeScale))) p.decodeScale = Number(raw.decodeScale);
+    if (typeof raw.logTransfer === 'boolean') p.logTransfer = raw.logTransfer;
+    if (typeof raw.externalAudioLock === 'boolean') p.externalAudioLock = raw.externalAudioLock;
+    if (DRC_MODES.includes(raw.drcMode)) p.drcMode = raw.drcMode;
+    if (isFiniteNumber(raw.drcCut)) p.drcCut = Math.min(18, Math.max(0, Math.round(raw.drcCut)));
+    if (isFiniteNumber(raw.drcBoost)) p.drcBoost = Math.min(18, Math.max(0, Math.round(raw.drcBoost)));
     return p;
   }
 
@@ -726,21 +884,150 @@
     } catch (_) {
       /* unsupported playback rate for this element */
     }
+    if (view.prefs.externalAudioLock) {
+      media.muted = false;
+      try { media.volume = 1; } catch (_) { /* ignore */ }
+    }
+    applyAudioPrefs();
+  }
+
+  function drcGainDb() {
+    const modeGain = { off: 0, light: 1, standard: 2, heavy: 3.5 }[view.prefs.drcMode] || 0;
+    // DRC cut/boost trim the output gain; the mode contributes a fixed make-up gain when active.
+    return (view.prefs.drcBoost - view.prefs.drcCut) + modeGain;
+  }
+
+  function applyAudioPrefs() {
+    const audio = view.audio;
+    if (audio && audio.drcGain && audio.ctx) {
+      const db = drcGainDb();
+      const gain = Math.pow(10, db / 20);
+      try { audio.drcGain.gain.setTargetAtTime(gain, audio.ctx.currentTime, 0.02); } catch (_) { /* ignore */ }
+    }
+    if (view.prefs.externalAudioLock) {
+      const media = mediaEl();
+      if (media) {
+        if (media.muted) media.muted = false;
+        try { media.volume = 1; } catch (_) { /* ignore */ }
+      }
+    }
+  }
+
+  function formatLastChecked(ts) {
+    if (!isFiniteNumber(ts) || ts <= 0) return 'Never';
+    try {
+      return new Date(ts).toLocaleString([], {
+        year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit',
+      });
+    } catch (_) {
+      return new Date(ts).toISOString();
+    }
+  }
+
+  function switchPrefTab(tab) {
+    view.prefTab = ['general', 'update', 'display', 'audio'].includes(tab) ? tab : 'general';
+    for (const button of document.querySelectorAll('.pref-tab')) {
+      const active = button.dataset.prefTab === view.prefTab;
+      button.classList.toggle('is-active', active);
+      button.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+    for (const panel of document.querySelectorAll('.pref-panel')) {
+      panel.hidden = panel.dataset.prefPanel !== view.prefTab;
+    }
+    if (view.prefTab === 'display' && !view.hwaccelChecked) loadHwaccelAvailability();
+  }
+
+  function hwaccelSummary(data) {
+    const encoders = data && Array.isArray(data.encoders) ? data.encoders : [];
+    const usableHw = encoders.filter((e) => e && e.usable === true && e.vendor && e.vendor !== 'cpu');
+    const choices = data && data.choices && typeof data.choices === 'object' ? data.choices : {};
+    const hwNames = [];
+    for (const codec of Object.keys(choices)) {
+      const list = choices[codec] && Array.isArray(choices[codec].hardware) ? choices[codec].hardware : [];
+      for (const item of list) {
+        if (item && typeof item.encoder === 'string' && !hwNames.includes(item.encoder)) hwNames.push(item.encoder);
+      }
+    }
+    const names = usableHw.length ? usableHw.map((e) => e.name).filter(Boolean) : hwNames;
+    const unique = [...new Set(names)];
+    return { available: unique.length > 0, names: unique };
+  }
+
+  function renderPrefDisplayAvailability() {
+    const status = $('pref-hw-status');
+    const decode = $('pref-hw-decode');
+    const render = $('pref-hw-render');
+    if (!status || !decode || !render) return;
+    if (!view.hwaccelChecked) {
+      status.textContent = 'Querying /api/hwaccel for hardware encoder availability…';
+      return;
+    }
+    if (!view.hwaccel) {
+      status.textContent = 'Hardware capability probe unavailable (/api/hwaccel did not respond) — CPU path only.';
+      decode.disabled = true;
+      render.disabled = true;
+      return;
+    }
+    const info = hwaccelSummary(view.hwaccel);
+    if (info.available) {
+      status.textContent = `Hardware encoders available: ${info.names.join(', ')}. Toggles below are enabled.`;
+      decode.disabled = false;
+      render.disabled = false;
+    } else {
+      status.textContent = 'No usable hardware encoder detected on this machine — CPU encoding only; hardware toggles are disabled.';
+      decode.disabled = true;
+      render.disabled = true;
+    }
+  }
+
+  async function loadHwaccelAvailability() {
+    try {
+      const data = await fetchJson('/api/hwaccel');
+      view.hwaccel = data;
+      view.hwaccelChecked = true;
+    } catch (_) {
+      view.hwaccel = null;
+      view.hwaccelChecked = true;
+    }
+    renderPrefDisplayAvailability();
+  }
+
+  function populatePreferencesDialog() {
+    const p = view.prefs;
+    $('pref-loop').checked = !!p.loop;
+    $('pref-speed').value = String(p.speed);
+    $('pref-overlays').checked = !!p.overlays;
+    $('pref-export-preset').value = p.exportPreset;
+    $('pref-export-dir').value = p.exportDir || '';
+    $('pref-watch-growing').checked = !!p.watchGrowing;
+    $('pref-update-auto').checked = !!p.updateAuto;
+    $('pref-version').textContent = view.version ? `OpenSight ${view.version}` : 'OpenSight —';
+    $('pref-last-checked').textContent = formatLastChecked(p.lastUpdateCheck);
+    $('pref-hw-decode').checked = !!p.hwDecode;
+    $('pref-hw-render').checked = !!p.hwRender;
+    $('pref-reduced-scale').checked = !!p.reducedScale;
+    $('pref-decode-scale').value = String(p.decodeScale);
+    $('pref-log-transfer').checked = !!p.logTransfer;
+    $('pref-external-audio-lock').checked = !!p.externalAudioLock;
+    $('pref-drc-mode').value = p.drcMode;
+    $('pref-drc-cut').value = String(p.drcCut);
+    $('pref-drc-boost').value = String(p.drcBoost);
+    $('pref-drc-cut-out').textContent = `${p.drcCut} dB`;
+    $('pref-drc-boost-out').textContent = `${p.drcBoost} dB`;
+    renderPrefDisplayAvailability();
   }
 
   function openPreferences() {
     const dialog = $('pref-dialog');
     if (!dialog) return;
-    $('pref-loop').checked = !!view.prefs.loop;
-    $('pref-speed').value = String(view.prefs.speed);
-    $('pref-overlays').checked = !!view.prefs.overlays;
-    $('pref-export-preset').value = view.prefs.exportPreset;
-    $('pref-export-dir').value = view.prefs.exportDir || '';
+    populatePreferencesDialog();
+    switchPrefTab(view.prefTab || 'general');
     if (typeof dialog.showModal === 'function') {
       if (!dialog.open) dialog.showModal();
     } else {
       dialog.setAttribute('open', '');
     }
+    renderPrefDisplayAvailability();
   }
 
   function closePreferences() {
@@ -756,12 +1043,26 @@
   function savePreferencesFromDialog() {
     const speed = Number($('pref-speed').value);
     const preset = $('pref-export-preset').value;
+    const hwAvailable = !!(view.hwaccel && hwaccelSummary(view.hwaccel).available);
+    const hwChecked = !!view.hwaccelChecked;
     view.prefs = normalizePrefs({
       loop: $('pref-loop').checked,
       speed: PLAYBACK_SPEEDS.includes(speed) ? speed : DEFAULT_PREFS.speed,
       overlays: $('pref-overlays').checked,
       exportPreset: EXPORT_PRESETS.includes(preset) ? preset : DEFAULT_PREFS.exportPreset,
       exportDir: $('pref-export-dir').value.trim(),
+      watchGrowing: $('pref-watch-growing').checked,
+      updateAuto: $('pref-update-auto').checked,
+      lastUpdateCheck: view.prefs.lastUpdateCheck || 0,
+      hwDecode: hwChecked ? (hwAvailable && $('pref-hw-decode').checked) : !!view.prefs.hwDecode,
+      hwRender: hwChecked ? (hwAvailable && $('pref-hw-render').checked) : !!view.prefs.hwRender,
+      reducedScale: $('pref-reduced-scale').checked,
+      decodeScale: Number($('pref-decode-scale').value),
+      logTransfer: $('pref-log-transfer').checked,
+      externalAudioLock: $('pref-external-audio-lock').checked,
+      drcMode: $('pref-drc-mode').value,
+      drcCut: Number($('pref-drc-cut').value),
+      drcBoost: Number($('pref-drc-boost').value),
     });
     savePreferences();
     view.overlays = !!view.prefs.overlays;
@@ -771,7 +1072,24 @@
     renderOverlays();
     syncExportForm(true);
     updateTransportState();
-    setStatus(`Preferences saved — loop ${view.prefs.loop ? 'on' : 'off'}, speed ${view.prefs.speed}×, preset ${view.prefs.exportPreset}`, 'ok');
+    setStatus(`Preferences saved — loop ${view.prefs.loop ? 'on' : 'off'}, speed ${view.prefs.speed}×, preset ${view.prefs.exportPreset}, watch ${view.prefs.watchGrowing ? 'on' : 'off'}`, 'ok');
+  }
+
+  async function checkForUpdates() {
+    const status = $('pref-update-status');
+    try {
+      const data = await fetchJson('/api/state');
+      if (data.version) setVersion(data.version);
+      view.prefs.lastUpdateCheck = Date.now();
+      savePreferences();
+      $('pref-version').textContent = `OpenSight ${view.version || data.version || '—'}`;
+      $('pref-last-checked').textContent = formatLastChecked(view.prefs.lastUpdateCheck);
+      if (status) status.textContent = `OpenSight ${view.version || data.version || '—'} is the local build — no network update service is configured.`;
+      setStatus(`Update check: OpenSight ${view.version || data.version || '—'} is current (local build, offline).`, 'info');
+    } catch (err) {
+      if (status) status.textContent = `Update check failed: ${err.message}`;
+      setStatus(`Update check failed: ${err.message}`, 'error');
+    }
   }
 
   function bindPreferences() {
@@ -782,6 +1100,15 @@
       event.preventDefault();
       savePreferencesFromDialog();
     });
+    for (const button of document.querySelectorAll('.pref-tab')) {
+      button.addEventListener('click', () => switchPrefTab(button.dataset.prefTab));
+    }
+    const check = $('pref-update-check');
+    if (check) check.addEventListener('click', checkForUpdates);
+    const cut = $('pref-drc-cut');
+    const boost = $('pref-drc-boost');
+    if (cut) cut.addEventListener('input', () => { $('pref-drc-cut-out').textContent = `${cut.value} dB`; });
+    if (boost) boost.addEventListener('input', () => { $('pref-drc-boost-out').textContent = `${boost.value} dB`; });
   }
 
   /* --------------------------------------------------------------- inspector */
@@ -826,12 +1153,18 @@
   }
 
   function valueNode(value, opts) {
-    // Read-only value pill. Unsupported fields stay plain pills in Edit mode too
-    // (real session edits live under Video ▸ Engine Session Edit).
+    // Read-only value pill. Rows marked `live` are changed through the Edit-mode
+    // controls; all other fields stay read-only pills with a clear read-only badge.
     const options = opts || {};
     const text = value === null || value === undefined || value === '' ? '—' : String(value);
     const pill = el('span', 'pill', text);
-    if (options.editable === true) pill.title = options.label ? `${options.label} — read-only (not writable by the native probes)` : 'read-only';
+    if (options.editable === true && !options.live) {
+      pill.title = options.label
+        ? `${options.label} — read-only (not writable by the native probes)`
+        : 'read-only';
+    } else if (options.live) {
+      pill.title = options.label ? `${options.label} — editable in Edit mode` : 'editable in Edit mode';
+    }
     return pill;
   }
 
@@ -841,12 +1174,17 @@
     row.append(el('span', 'insp-label', `${label}:`));
     const cell = el('div', 'insp-value');
     if (options.node instanceof Node) cell.append(options.node);
-    else cell.append(valueNode(value, { label, editable: options.editable === true }));
+    else cell.append(valueNode(value, { label, editable: options.editable === true || options.live === true, live: options.live === true }));
     if (options.badge) cell.append(conflictBadge(options.badge));
-    if (options.editable === true && view.inspectorMode === 'edit') {
-      const hasValue = value !== null && value !== undefined && value !== '';
-      // Native probe-backed cells are read-only (flags +0xc4 bit 0 = 1).
-      cell.append(dpropertyBadge(dpropertyEditability(hasValue ? 1 : 0, 1)));
+    if (view.inspectorMode === 'edit') {
+      if (options.live === true) {
+        // Backed by /api/document/edit (or an Engine command) — really editable.
+        cell.append(dpropertyBadge(dpropertyEditability(1, 0)));
+      } else if (options.editable === true) {
+        const hasValue = value !== null && value !== undefined && value !== '';
+        // Native probe-backed cells are read-only (flags +0xc4 bit 0 = 1).
+        cell.append(dpropertyBadge(dpropertyEditability(hasValue ? 1 : 0, 1)));
+      }
     }
     row.append(cell);
     return row;
@@ -862,14 +1200,18 @@
     head.append(caret, el('h4', 'section-title', title));
     const actions = el('div', 'section-actions');
     for (const act of options.actions || []) {
-      if (!act.command) continue; // only real Engine-backed actions are rendered
+      if (!act.command && !act.action) continue; // only real Engine/UI-backed actions are rendered
       const button = el('button', 'icon-btn');
       button.type = 'button';
-      button.title = act.title || act.label || act.command;
-      button.setAttribute('aria-label', act.title || act.label || act.command);
+      button.title = act.title || act.label || act.command || act.action;
+      button.setAttribute('aria-label', act.title || act.label || act.command || act.action);
       button.append(svgIcon(act.icon || 'sliders'));
-      button.dataset.command = act.command;
-      button.dataset.enginelabel = act.label || act.title || act.command;
+      if (act.command) {
+        button.dataset.command = act.command;
+        button.dataset.enginelabel = act.label || act.title || act.command;
+      } else {
+        button.dataset.uiAction = act.action;
+      }
       actions.append(button);
     }
     if (actions.childElementCount) head.append(actions);
@@ -916,7 +1258,11 @@
         if (spec.onClick) {
           tr.classList.add('is-clickable');
           tr.tabIndex = 0;
-          tr.addEventListener('click', spec.onClick);
+          const rowClick = (event) => {
+            if (event.target && event.target.closest && event.target.closest('input, select, button, textarea, a')) return;
+            spec.onClick(event);
+          };
+          tr.addEventListener('click', rowClick);
           tr.addEventListener('keydown', (event) => {
             if (event.key === 'Enter' || event.key === ' ') {
               event.preventDefault();
@@ -965,7 +1311,7 @@
     }
 
     if (isEdit) {
-      body.append(el('div', 'insp-mode-note', 'Edit mode — fields marked with a dashed border are read-only in this build (hover for details). Editability follows DProperty: IsReadOnly is bit 0 of flags (+0xc4), Populated is the byte at +0xc0. The Engine session crop/size controls under Video are live.'));
+      body.append(el('div', 'insp-mode-note', 'Edit mode — controls with an Edit panel below the section send real document edits (/api/document/edit or Engine commands). Fields marked Read-only cannot be mutated by this build: their dashed badge follows DProperty (IsReadOnly is bit 0 of flags at +0xc4, Populated is the byte at +0xc0).'));
       const legend = el('div', 'dprop-legend');
       legend.dataset.dpropLegend = '1';
       const editableSample = dpropertyBadge(dpropertyEditability(1, 0));
@@ -1020,8 +1366,23 @@
         else display = String(value);
         return [prettyKey(key), display];
       });
-    const meta = inspSection('Metadata', { actions: [] });
+    const editState = currentEdits();
+    for (let i = 0; i < editState.metadata.length; i += 1) {
+      const entry = editState.metadata[i] || {};
+      const valueWrap = el('span', 'meta-user-value');
+      valueWrap.append(el('span', null, entry.value === undefined || entry.value === null || entry.value === '' ? '—' : String(entry.value)));
+      const remove = el('button', 'row-btn is-danger', 'Remove');
+      remove.type = 'button';
+      remove.dataset.metadataRemove = String(i);
+      remove.title = `Remove session metadata "${entry.name || entry.key || i}"`;
+      valueWrap.append(remove);
+      metaRows.push([`${entry.name || entry.key || `Metadata ${i + 1}`} [${entry.key || ''}] (session)`, valueWrap]);
+    }
+    const meta = inspSection('Metadata', {
+      actions: [{ icon: 'plus', action: 'add-metadata', label: 'Add Metadata…', title: 'Add Metadata… (session metadata entry)' }],
+    });
     meta.body.append(buildTable('FileTabMetadataTable', ['Key', 'Value'], metaRows, { empty: 'No container metadata reported.' }));
+    meta.body.append(el('p', 'insp-note', 'Metadata entries marked (session) are added through the Add Metadata dialog and live in the GUI session; they are not written into the media file.'));
     body.append(meta.root);
 
     const secAudio = inspSection('Secondary Audio', { actions: [] });
@@ -1044,13 +1405,34 @@
     const codecText = codecs.length ? codecs.join(', ') : aviCodec;
     const colour = videoColourInfo(doc, 0);
     const colourType = colour && typeof colour.colourType === 'string' && colour.colourType ? colour.colourType : null;
-    const colorSpaceText = colour
-      ? (isFiniteNumber(colour.matrix) ? (colour.matrix === 0 ? 'RGB' : 'YCbCr (YUV)') : colourType)
-      : null;
-    const primariesText = colour ? colourValueText(colour.primaries, colour.primariesName) : null;
-    const matrixText = colour ? colourValueText(colour.matrix, colour.matrixName) : null;
-    const transferText = colour ? colourValueText(colour.transfer, colour.transferName) : null;
-    const rangeText = colour && typeof colour.fullRange === 'boolean' ? (colour.fullRange ? 'Full' : 'Limited') : null;
+    const editState = currentEdits();
+    const cedit = editState.color || {};
+    const probeVt = Array.isArray(doc.videoTracks) && doc.videoTracks[0] && typeof doc.videoTracks[0] === 'object' ? doc.videoTracks[0] : null;
+    const colorSpaceText = cedit.matrix
+      ? (COLOR_LABELS.matrix[cedit.matrix] || cedit.matrix)
+      : colour
+        ? (isFiniteNumber(colour.matrix) ? (colour.matrix === 0 ? 'RGB' : 'YCbCr (YUV)') : colourType)
+        : null;
+    const primariesText = cedit.primaries
+      ? (COLOR_LABELS.primaries[cedit.primaries] || cedit.primaries)
+      : colour ? colourValueText(colour.primaries, colour.primariesName) : null;
+    const matrixText = cedit.matrix
+      ? (COLOR_LABELS.matrix[cedit.matrix] || cedit.matrix)
+      : colour ? colourValueText(colour.matrix, colour.matrixName) : null;
+    const transferText = cedit.transfer
+      ? (COLOR_LABELS.transfer[cedit.transfer] || cedit.transfer)
+      : colour ? colourValueText(colour.transfer, colour.transferName) : null;
+    const rangeText = cedit.range
+      ? (COLOR_LABELS.range[cedit.range] || cedit.range)
+      : colour && typeof colour.fullRange === 'boolean' ? (colour.fullRange ? 'Full' : 'Limited') : null;
+    const ca = editState.clean_aperture && typeof editState.clean_aperture === 'object' ? editState.clean_aperture : null;
+    const cleanApertureText = ca ? `L ${ca.left} · T ${ca.top} · R ${ca.right} · B ${ca.bottom}` : null;
+    const parEdit = editState.pixel_aspect_ratio && typeof editState.pixel_aspect_ratio === 'object' ? editState.pixel_aspect_ratio : null;
+    const probePar = probeVt && probeVt.pixelAspect && isFiniteNumber(probeVt.pixelAspect.hSpacing)
+      ? `${probeVt.pixelAspect.hSpacing}:${probeVt.pixelAspect.vSpacing}` : null;
+    const parText = parEdit ? (parEdit.label || `${parEdit.h}:${parEdit.v}`) : probePar;
+    const videoLangText = editState.video_language
+      || (probeVt && typeof probeVt.language === 'string' && probeVt.language ? probeVt.language : null);
     let dynamicRangeText = null;
     let hdrBadgeText = null;
     if (colour && colourType) {
@@ -1062,6 +1444,11 @@
       } else if (isFiniteNumber(colour.transfer)) {
         dynamicRangeText = 'SDR';
       }
+    }
+    if (cedit.transfer) {
+      if (cedit.transfer === 'smpte2084') { hdrBadgeText = 'HDR'; dynamicRangeText = 'HDR · PQ (SMPTE ST 2084)'; }
+      else if (cedit.transfer === 'arib-std-b67') { hdrBadgeText = 'HDR'; dynamicRangeText = 'HDR · HLG (ARIB STD-B67)'; }
+      else dynamicRangeText = cedit.transfer === 'srgb' ? 'SDR · sRGB' : 'SDR · BT.709';
     }
     let dynamicRangeNode = null;
     if (dynamicRangeText) {
@@ -1098,12 +1485,12 @@
       inspRow('Bit Rate', bitrateText, { editable: true, badge: 'bit-rate' }),
       inspRow('Bit Depth', null, { editable: true, badge: 'bit-depth' }),
       inspRow('Chroma Subsampling', null, { editable: true, badge: 'chroma-subsampling' }),
-      inspRow('Color Space', colorSpaceText, { editable: true, badge: 'color-space' }),
-      inspRow('Color Primaries', primariesText, { editable: true, badge: 'color-primaries', sub: true }),
-      inspRow('Matrix Coefficients', matrixText, { editable: true, badge: 'matrix-coefficients', sub: true }),
-      inspRow('Transfer Characteristics', transferText, { editable: true, badge: 'transfer-characteristics', sub: true }),
-      inspRow('Range', rangeText, { editable: true, badge: 'range' }),
-      inspRow('Dynamic Range', dynamicRangeText, { editable: true, node: dynamicRangeNode }),
+      inspRow('Color Space', colorSpaceText, { live: true, badge: 'color-space' }),
+      inspRow('Color Primaries', primariesText, { live: true, badge: 'color-primaries', sub: true }),
+      inspRow('Matrix Coefficients', matrixText, { live: true, badge: 'matrix-coefficients', sub: true }),
+      inspRow('Transfer Characteristics', transferText, { live: true, badge: 'transfer-characteristics', sub: true }),
+      inspRow('Range', rangeText, { live: true, badge: 'range' }),
+      inspRow('Dynamic Range', dynamicRangeText, { live: true, node: dynamicRangeNode }),
     );
     if (view.inspectorMode === 'edit') {
       video.body.append(
@@ -1113,14 +1500,14 @@
     }
     video.body.append(
       inspRow('Alpha Channel', null, { editable: true, badge: 'alpha-channel' }),
-      inspRow('Language', null, { editable: true, badge: 'language' }),
+      inspRow('Language', videoLangText, { live: true, badge: 'language' }),
       inspRow('Duration', durationText, { editable: true, badge: 'duration' }),
       inspRow('Rate', exactFps ? rateText : null, { editable: true, badge: 'frame-rate-field-order' }),
       inspRow('Encoded Size', encodedSize),
-      inspRow('Crop (L, T, R, B)', cropText),
-      inspRow('Clean Aperture', null, { editable: true, badge: 'clean-aperture' }),
-      inspRow('Aspect Ratio', aspect, { editable: true, badge: 'pixel-aspect-ratio' }),
-      inspRow('Display Size', displaySize, { editable: true }),
+      inspRow('Crop (L, T, R, B)', cropText, { live: true }),
+      inspRow('Clean Aperture', cleanApertureText, { live: true, badge: 'clean-aperture' }),
+      inspRow('Aspect Ratio', aspect ? (parText ? `${aspect} · PAR ${parText}` : aspect) : (parText ? `PAR ${parText}` : null), { live: true, badge: 'pixel-aspect-ratio' }),
+      inspRow('Display Size', displaySize, { live: true }),
     );
     body.append(video.root);
 
@@ -1162,10 +1549,193 @@
     return input;
   }
 
+  function textField(value, label, placeholder) {
+    const input = el('input');
+    input.type = 'text';
+    input.value = value === null || value === undefined ? '' : String(value);
+    input.title = label;
+    input.setAttribute('aria-label', label);
+    if (placeholder) input.placeholder = placeholder;
+    input.spellcheck = false;
+    input.autocomplete = 'off';
+    return input;
+  }
+
+  function selectField(label, options, value) {
+    const select = el('select');
+    select.title = label;
+    select.setAttribute('aria-label', label);
+    for (const [val, text] of options) {
+      const option = el('option', null, text);
+      option.value = val;
+      if (String(val) === String(value === null || value === undefined ? '' : value)) option.selected = true;
+      select.append(option);
+    }
+    return select;
+  }
+
+  function editPanel(kind, title) {
+    const panel = el('div', 'insp-edit-panel');
+    panel.dataset.editPanel = kind;
+    panel.append(el('h5', null, title));
+    const fields = el('div', 'edit-fields');
+    panel.append(fields);
+    return { panel, fields };
+  }
+
+  function applyButton(kind, label, title) {
+    const button = el('button', 'btn btn-ghost btn-xs', label);
+    button.type = 'button';
+    button.dataset.docApply = kind;
+    button.title = title;
+    return button;
+  }
+
+  function applySessionFields(grid, keys) {
+    const out = {};
+    for (const key of keys) {
+      const input = grid.querySelector(`[data-doc-field="${key}"]`);
+      const raw = input ? String(input.value).trim() : '';
+      if (!/^\d+$/.test(raw)) return null;
+      const n = Number(raw);
+      if (!Number.isSafeInteger(n) || n < 0) return null;
+      out[key] = n;
+    }
+    return out;
+  }
+
+  async function applyDocEdit(button) {
+    const panel = button.closest('[data-edit-panel]') || button.closest('.edit-grid') || button.closest('.insp-section');
+    if (!panel) return;
+    const kind = button.dataset.docApply;
+    const label = button.title || 'Inspector edit';
+    if (kind === 'reset') {
+      await documentEdit({ field: 'reset' }, 'Session document edits reset');
+      return;
+    }
+    if (kind === 'clean_aperture') {
+      const values = applySessionFields(panel, ['left', 'top', 'right', 'bottom']);
+      if (!values) {
+        setStatus('Clean aperture needs four non-negative whole numbers.', 'error');
+        return;
+      }
+      await documentEdit({ field: 'clean_aperture', value: values }, label);
+      return;
+    }
+    if (kind === 'pixel_aspect_ratio') {
+      const values = applySessionFields(panel, ['h', 'v']);
+      if (!values || values.h < 1 || values.v < 1) {
+        setStatus('Pixel aspect ratio needs two positive whole numbers (1..1000).', 'error');
+        return;
+      }
+      await documentEdit({ field: 'pixel_aspect_ratio', value: values }, label);
+      return;
+    }
+    if (kind === 'color') {
+      const value = {};
+      for (const key of ['primaries', 'matrix', 'transfer', 'range']) {
+        const input = panel.querySelector(`[data-doc-field="${key}"]`);
+        value[key] = input ? String(input.value) : '';
+      }
+      await documentEdit({ field: 'color', value }, label);
+      return;
+    }
+    if (kind === 'video_language') {
+      const input = panel.querySelector('[data-doc-field="language"]');
+      const raw = input ? String(input.value).trim() : '';
+      await documentEdit({ field: 'video_language', value: raw || null }, label);
+      return;
+    }
+    if (kind === 'audio_language') {
+      const index = Number(button.dataset.audioIndex);
+      const input = panel.querySelector('[data-doc-field="language"]');
+      const raw = input ? String(input.value).trim() : '';
+      await documentEdit({ field: 'audio', index, value: { language: raw || null } }, label);
+      return;
+    }
+    if (kind === 'subtitle') {
+      const value = {};
+      for (const key of ['language', 'encoding', 'timecode_format', 'start_timecode']) {
+        const input = panel.querySelector(`[data-doc-field="${key}"]`);
+        value[key] = input ? String(input.value).trim() : '';
+      }
+      await documentEdit({ field: 'subtitle', value }, label);
+      return;
+    }
+    if (kind === 'trim-clear') {
+      await documentEdit({ field: 'trim', value: null }, 'Session trim cleared');
+      return;
+    }
+    if (kind === 'trim') {
+      const parseMs = (key) => {
+        const input = panel.querySelector(`[data-doc-field="${key}"]`);
+        const raw = input ? String(input.value).trim() : '';
+        if (raw === '') return null;
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < 0) return undefined;
+        return Math.round(n * 1000);
+      };
+      const inMs = parseMs('in_ms');
+      const outMs = parseMs('out_ms');
+      if (inMs === undefined || outMs === undefined) {
+        setStatus('Trim In and Out must be non-negative seconds.', 'error');
+        return;
+      }
+      if (inMs !== null && outMs !== null && inMs >= outMs) {
+        setStatus('Trim Out must be greater than Trim In.', 'error');
+        return;
+      }
+      await documentEdit({ field: 'trim', value: { in_ms: inMs, out_ms: outMs } }, label);
+      return;
+    }
+    if (kind === 'chapter-add' || kind === 'chapter-update') {
+      const titleInput = $('chapter-title');
+      const startInput = $('chapter-start');
+      const title = titleInput ? titleInput.value.trim() : '';
+      const startRaw = startInput ? startInput.value.trim() : '';
+      const startSec = Number(startRaw);
+      if (!title) { setStatus('Chapter title is required.', 'error'); return; }
+      if (!Number.isFinite(startSec) || startSec < 0) { setStatus('Chapter start must be non-negative seconds.', 'error'); return; }
+      const payload = { field: 'chapter', action: kind === 'chapter-update' ? 'update' : 'add', value: { title, start_ms: Math.round(startSec * 1000) } };
+      if (kind === 'chapter-update') payload.index = view.chapterEdit;
+      const ok = await documentEdit(payload, kind === 'chapter-update' ? `Chapter updated: ${title}` : `Chapter added: ${title}`);
+      if (ok) {
+        view.chapterEdit = null;
+        await refreshState();
+      }
+      return;
+    }
+    if (kind === 'flag-add' || kind === 'flag-update') {
+      const title = ($('flag-title') ? $('flag-title').value : '').trim();
+      const details = ($('flag-details') ? $('flag-details').value : '').trim();
+      const startRaw = $('flag-start') ? $('flag-start').value.trim() : '';
+      const endRaw = $('flag-end') ? $('flag-end').value.trim() : '';
+      const startSec = Number(startRaw === '' ? 'NaN' : startRaw);
+      const endSec = Number(endRaw === '' ? 'NaN' : endRaw);
+      const level = $('flag-level') ? $('flag-level').value : 'info';
+      if (!title) { setStatus('Flag title is required.', 'error'); return; }
+      if (!Number.isFinite(startSec) || startSec < 0 || !Number.isFinite(endSec) || endSec < startSec) {
+        setStatus('Flag Start/End must be non-negative seconds with End >= Start.', 'error');
+        return;
+      }
+      const payload = {
+        field: 'flag',
+        action: kind === 'flag-update' ? 'update' : 'add',
+        value: { title, details, start_ms: Math.round(startSec * 1000), end_ms: Math.round(endSec * 1000), level },
+      };
+      if (kind === 'flag-update') payload.index = view.flagEdit;
+      const ok = await documentEdit(payload, kind === 'flag-update' ? `Flag updated: ${title}` : `Flag added: ${title}`);
+      if (ok) {
+        view.flagEdit = null;
+        await refreshState();
+      }
+    }
+  }
+
   function renderVideoSessionEdit(body) {
     const video = engineVideo();
     const section = inspSection('Engine Session Edit', { actions: [] });
-    section.body.append(el('p', 'insp-note', 'Live edits: these controls send Engine commands (video crop, video size, video revert). They update the Engine session document in memory and are not written to the file.'));
+    section.body.append(el('p', 'insp-note', 'Live edits: these controls send Engine commands (video crop, video size, video revert) or /api/document/edit (clean aperture, pixel aspect ratio, colour values, video language). They update the session document in memory and are not written to the file.'));
     if (!video) {
       section.body.append(el('p', 'insp-note', 'No Engine video document is available yet.'));
       body.append(section.root);
@@ -1209,6 +1779,57 @@
     sizeFields.append(applySize, revert);
     sizeGrid.append(sizeFields);
     section.body.append(sizeGrid);
+
+    const editState = currentEdits();
+    const ca = editState.clean_aperture && typeof editState.clean_aperture === 'object' ? editState.clean_aperture : { left: 0, top: 0, right: 0, bottom: 0 };
+    const caPanel = editPanel('clean-aperture', 'Clean Aperture');
+    for (const [key, label] of [['left', 'Left'], ['top', 'Top'], ['right', 'Right'], ['bottom', 'Bottom']]) {
+      const input = numberField(ca[key] || 0, `Clean aperture ${label}`, 0);
+      input.dataset.docField = key;
+      input.min = '0';
+      input.max = '16384';
+      caPanel.fields.append(input);
+    }
+    caPanel.fields.append(applyButton('clean_aperture', 'Apply Clean Aperture', 'Apply Clean Aperture via /api/document/edit'));
+    section.body.append(caPanel.panel);
+
+    const par = editState.pixel_aspect_ratio && typeof editState.pixel_aspect_ratio === 'object' ? editState.pixel_aspect_ratio : { h: 1, v: 1 };
+    const parPanel = editPanel('aspect-ratio', 'Pixel Aspect Ratio (h:v)');
+    for (const [key, label] of [['h', 'PAR horizontal'], ['v', 'PAR vertical']]) {
+      const input = numberField(par[key] || 1, label, 1);
+      input.dataset.docField = key;
+      input.max = '1000';
+      parPanel.fields.append(input);
+    }
+    parPanel.fields.append(applyButton('pixel_aspect_ratio', 'Apply Aspect Ratio', 'Apply pixel aspect ratio via /api/document/edit'));
+    section.body.append(parPanel.panel);
+
+    const color = editState.color || {};
+    const colorPanel = editPanel('color', 'Color Values');
+    const colorSelects = [
+      ['primaries', 'Color primaries', [['', '(probe / unchanged)'], ...Object.entries(COLOR_LABELS.primaries)]],
+      ['matrix', 'Matrix coefficients', [['', '(probe / unchanged)'], ...Object.entries(COLOR_LABELS.matrix)]],
+      ['transfer', 'Transfer characteristics', [['', '(probe / unchanged)'], ...Object.entries(COLOR_LABELS.transfer)]],
+      ['range', 'Range', [['', '(probe / unchanged)'], ...Object.entries(COLOR_LABELS.range)]],
+    ];
+    for (const [key, label, options] of colorSelects) {
+      const select = selectField(label, options, color[key] || '');
+      select.dataset.docField = key;
+      colorPanel.fields.append(select);
+    }
+    colorPanel.fields.append(applyButton('color', 'Apply Color', 'Apply colour primaries/matrix/transfer/range via /api/document/edit'));
+    section.body.append(colorPanel.panel);
+
+    const langPanel = editPanel('video-language', 'Video Language');
+    const langInput = textField(editState.video_language || '', 'Video language', 'e.g. eng');
+    langInput.dataset.docField = 'language';
+    langInput.maxLength = 32;
+    langPanel.fields.append(langInput, applyButton('video_language', 'Apply Language', 'Apply video language via /api/document/edit'));
+    section.body.append(langPanel.panel);
+
+    const resetRow = el('div', 'insp-btn-row');
+    resetRow.append(applyButton('reset', 'Reset Session Edits', 'Clear all session document edits (clean aperture, PAR, colour, audio, subtitle, trim, chapters, flags, metadata)'));
+    section.body.append(resetRow);
 
     section.body.append(el('p', 'insp-note', `Engine document right now: ${video.display_width}×${video.display_height}, crop ${video.crop_left}/${video.crop_top}/${video.crop_right}/${video.crop_bottom}.`));
     body.append(section.root);
@@ -1262,18 +1883,32 @@
     const mutedNow = !!(media && media.muted);
 
     const section = inspSection('Audio', { actions: [] });
+    const isEdit = view.inspectorMode === 'edit';
     const rows = [];
     for (let i = 0; i < count; i += 1) {
       const track = audioTrackInfo(doc, i);
       const trackChannels = channelsLabel(audioTrackNumber(track, 'channels', 'channels', doc));
       const trackFormat = audioTrackFormat(doc, track);
+      const ae = audioEdit(i);
+      const lang = ae.language || (track && typeof track.language === 'string' && track.language ? track.language : null);
       const mute = el('input');
       mute.type = 'checkbox';
       mute.dataset.audioMute = String(i);
-      mute.disabled = !playable;
-      mute.checked = mutedNow;
-      mute.title = playable ? 'Mute / unmute the player audio stream' : 'No playable audio element for this container';
+      mute.disabled = !isEdit;
+      mute.checked = !!ae.mute;
+      mute.title = isEdit
+        ? 'Session mute state for this track — sends /api/document/edit (audio.mute)'
+        : 'Read-only in Inspect mode — switch to Edit to change mute';
       mute.setAttribute('aria-label', `Mute audio track ${i + 1}`);
+      const solo = el('input');
+      solo.type = 'checkbox';
+      solo.dataset.audioSolo = String(i);
+      solo.disabled = !isEdit;
+      solo.checked = !!ae.solo;
+      solo.title = isEdit
+        ? 'Session solo state for this track — sends /api/document/edit (audio.solo)'
+        : 'Read-only in Inspect mode — switch to Edit to change solo';
+      solo.setAttribute('aria-label', `Solo audio track ${i + 1}`);
       rows.push({
         className: i === view.selectedAudio ? 'is-selected' : '',
         title: 'Select audio track',
@@ -1287,17 +1922,21 @@
           fileName,
           trackChannels,
           trackFormat,
-          null,
+          lang,
           el('span', 'avail', playable ? 'Ready' : 'Not decoded'),
           mute,
+          solo,
         ],
       });
     }
     section.body.append(buildTable(
       'AudioTrackTable',
-      ['Track', 'Name', 'File', 'Channels', 'Format', 'Language', 'Availability', 'Mute'],
+      ['Track', 'Name', 'File', 'Channels', 'Format', 'Language', 'Availability', 'Mute', 'Solo'],
       rows,
     ));
+    section.body.append(el('p', 'insp-note', isEdit
+      ? 'Mute and Solo checkboxes and the Language editor below send session edits to /api/document/edit. Both states are stored in the GUI session document.'
+      : 'Mute and Solo checkboxes are read-only in Inspect mode; switch to Edit to change them.'));
 
     if (view.selectedAudio >= count) {
       section.body.append(emptyState('No Selection', 'Select an audio track to inspect its details.'));
@@ -1317,6 +1956,8 @@
     const sampleRate = isFiniteNumber(rateVal) && rateVal > 0 ? `${rateVal} Hz` : null;
     const bitRate = wavBitRateText(doc);
     const est = estDurationMs();
+    const selectedEdit = audioEdit(view.selectedAudio);
+    const selectedLang = selectedEdit.language || (selectedTrack && typeof selectedTrack.language === 'string' && selectedTrack.language ? selectedTrack.language : null);
     details.append(
       inspRow('Program', labels[view.selectedAudio] || `Audio ${view.selectedAudio + 1}`, { editable: true }),
       inspRow('Format', selFormat, { editable: true }),
@@ -1324,9 +1965,19 @@
       inspRow('Bit Depth', bitDepth, { editable: true }),
       inspRow('Bit Rate', bitRate, { editable: true }),
       inspRow('Sample Rate', sampleRate, { editable: true }),
-      inspRow('Language', null, { editable: true }),
+      inspRow('Language', selectedLang, { live: true }),
       inspRow('Duration', isFiniteNumber(est) ? formatDuration(est) : null, { editable: true }),
     );
+    if (isEdit) {
+      const panel = editPanel('audio-language', `Audio Session Language · Track ${view.selectedAudio + 1}`);
+      const input = textField(selectedEdit.language || '', 'Audio language', 'e.g. eng');
+      input.dataset.docField = 'language';
+      input.maxLength = 32;
+      const apply = applyButton('audio_language', 'Apply Language', `Apply language for audio track ${view.selectedAudio + 1} via /api/document/edit`);
+      apply.dataset.audioIndex = String(view.selectedAudio);
+      panel.fields.append(input, apply);
+      details.append(panel.panel);
+    }
     const otherRows = [];
     if (isFiniteNumber(doc['audio track count'])) otherRows.push(['Audio track count', String(doc['audio track count'])]);
     if (codecs.length) otherRows.push(['Audio codecs', codecs.join(', ')]);
@@ -1380,17 +2031,35 @@
       }
       section.body.append(buildTable('MetadataTable', ['Track', 'File', 'Format', 'Language'], rows));
 
+      const subEdit = subtitleEdit();
       const details = el('div', 'insp-details');
       details.dataset.panel = 'SubtitleDetails';
       details.append(el('h5', 'subhead', 'SubtitleDetails'));
       details.append(
         inspRow('Format', formatText, { editable: true }),
-        inspRow('Encoding', null, { editable: true }),
-        inspRow('Language', null, { editable: true }),
-        inspRow('Timecode Format', '00:00:00:00', { editable: true }),
-        inspRow('Start', '00:00:00:00', { editable: true }),
+        inspRow('Encoding', subEdit.encoding || null, { live: true }),
+        inspRow('Language', subEdit.language || null, { live: true }),
+        inspRow('Timecode Format', subEdit.timecode_format || null, { live: true }),
+        inspRow('Start', subEdit.start_timecode || null, { live: true }),
         inspRow('Duration', isFiniteNumber(est) ? formatDuration(est) : null, { editable: true }),
       );
+      if (view.inspectorMode === 'edit') {
+        const panel = editPanel('subtitles', 'Subtitle Edits');
+        const specs = [
+          ['language', 'Subtitle language', subEdit.language || '', 'e.g. eng', 32],
+          ['encoding', 'Subtitle encoding', subEdit.encoding || '', 'e.g. UTF-8', 32],
+          ['timecode_format', 'Timecode format', subEdit.timecode_format || '', 'e.g. 30 fps NDF', 32],
+          ['start_timecode', 'Start timecode', subEdit.start_timecode || '', '00:00:00:00', 16],
+        ];
+        for (const [key, label, value, placeholder, max] of specs) {
+          const input = textField(value, label, placeholder);
+          input.dataset.docField = key;
+          input.maxLength = max;
+          panel.fields.append(input);
+        }
+        panel.fields.append(applyButton('subtitle', 'Apply Subtitles', 'Apply subtitle language, encoding, timecode format and start timecode via /api/document/edit'));
+        details.append(panel.panel);
+      }
       const otherRows = [['Subtitle track count', String(count)]];
       if (labels.length) otherRows.push(['Track labels', labels.join(', ')]);
       if (formatText) otherRows.push(['Subtitle codecs', formatText]);
@@ -1426,16 +2095,19 @@
   function renderTimeTab(body, doc) {
     const est = estDurationMs();
     const exactFps = docFps(doc);
-    const durationSec = isFiniteNumber(est) ? est / 1000 : null;
     const liveNow = currentMediaTime();
+    const isEdit = view.inspectorMode === 'edit';
+    const edits = currentEdits();
+    const subEdit = subtitleEdit();
+    const startTc = subEdit.start_timecode || '00:00:00:00';
     const timecode = inspSection('Timecode', { actions: [] });
-    const startCell = valueNode('00:00:00:00', { label: 'Starting timecode', editable: true });
+    const startCell = valueNode(startTc, { label: 'Starting timecode', editable: true, live: true });
     timecode.body.append(buildTable(
       'TimecodeTable',
       ['Source', 'Starting Timecode', 'Current (player)'],
       [['Document timeline', startCell, liveNow === null ? '—' : formatTimecode(liveNow, fpsRate())]],
     ));
-    timecode.body.append(el('p', 'insp-note', `Estimated duration: ${isFiniteNumber(est) ? formatDuration(est) : '—'}. Frame rate: ${exactFps ? fpsLabel(doc) : `${DEFAULT_FPS} fps assumed for stepping`}. Start timecode is the document origin; the probes do not report a timecode track.`));
+    timecode.body.append(el('p', 'insp-note', `Estimated duration: ${isFiniteNumber(est) ? formatDuration(est) : '—'}. Frame rate: ${exactFps ? fpsLabel(doc) : `${DEFAULT_FPS} fps assumed for stepping`}. The native probes do not report a timecode track; the starting timecode is the document origin or the Subtitle Edits start timecode.`));
     body.append(timecode.root);
 
     const trim = inspSection('Trim', { actions: [] });
@@ -1459,6 +2131,9 @@
       row.append(cell);
       trim.body.append(row);
     }
+    const trimEdit = edits.trim && typeof edits.trim === 'object' ? edits.trim : {};
+    const trimInMs = isFiniteNumber(trimEdit.in_ms) ? trimEdit.in_ms : null;
+    const trimOutMs = isFiniteNumber(trimEdit.out_ms) ? trimEdit.out_ms : null;
     const trimmed = isFiniteNumber(view.marks.in) && isFiniteNumber(view.marks.out) && view.marks.out > view.marks.in
       ? view.marks.out - view.marks.in
       : null;
@@ -1482,11 +2157,86 @@
       trimButtons.append(button);
     }
     trim.body.append(trimButtons);
-    trim.body.append(el('p', 'insp-note', 'Marks use the current player time and can be copied into the Export form trim fields.'));
+    trim.body.append(
+      inspRow('Session Trim In', isFiniteNumber(trimInMs) ? formatDuration(trimInMs) : null, { live: true }),
+      inspRow('Session Trim Out', isFiniteNumber(trimOutMs) ? formatDuration(trimOutMs) : null, { live: true }),
+    );
+    if (isEdit) {
+      const panel = editPanel('trim', 'Trim Edits (seconds)');
+      const inInput = textField(isFiniteNumber(trimInMs) ? String(trimInMs / 1000) : '', 'Trim In (seconds)', '0');
+      inInput.type = 'number';
+      inInput.min = '0';
+      inInput.step = '0.001';
+      inInput.dataset.docField = 'in_ms';
+      const outInput = textField(isFiniteNumber(trimOutMs) ? String(trimOutMs / 1000) : '', 'Trim Out (seconds)', 'duration');
+      outInput.type = 'number';
+      outInput.min = '0';
+      outInput.step = '0.001';
+      outInput.dataset.docField = 'out_ms';
+      const clearTrim = applyButton('trim-clear', 'Clear Trim', 'Clear the session trim In/Out');
+      panel.fields.append(inInput, outInput, applyButton('trim', 'Apply Trim', 'Apply session trim In/Out via /api/document/edit'), clearTrim);
+      trim.body.append(panel.panel);
+    }
+    trim.body.append(el('p', 'insp-note', 'Marks use the current player time and can be copied into the Export form trim fields. Session trim values are stored in the GUI session document.'));
     body.append(trim.root);
 
     const chapters = inspSection('Chapters', { actions: [] });
-    chapters.body.append(buildTable('ChaptersTable', ['Title', 'Time', 'Go'], [], { empty: 'No chapters reported.' }));
+    const chapterList = Array.isArray(edits.chapters) ? edits.chapters : [];
+    const chapterRows = chapterList.map((chapter, i) => {
+      const go = el('button', 'btn btn-ghost btn-xs', 'Go');
+      go.type = 'button';
+      go.dataset.chapterGo = String(i);
+      go.title = `Seek to chapter "${chapter.title || i + 1}"`;
+      const cells = [
+        chapter.title || `Chapter ${i + 1}`,
+        formatTimecode((isFiniteNumber(chapter.start_ms) ? chapter.start_ms : 0) / 1000, fpsRate()),
+        go,
+      ];
+      if (isEdit) {
+        const wrap = el('span', 'row-actions');
+        const edit = el('button', 'row-btn', 'Edit');
+        edit.type = 'button';
+        edit.dataset.chapterEdit = String(i);
+        edit.title = `Edit chapter "${chapter.title || i + 1}"`;
+        const remove = el('button', 'row-btn is-danger', 'Remove');
+        remove.type = 'button';
+        remove.dataset.chapterRemove = String(i);
+        remove.title = `Remove chapter "${chapter.title || i + 1}"`;
+        wrap.append(edit, remove);
+        cells.push(wrap);
+      }
+      return cells;
+    });
+    chapters.body.append(buildTable(
+      'ChaptersTable',
+      isEdit ? ['Title', 'Time', 'Go', 'Edit'] : ['Title', 'Time', 'Go'],
+      chapterRows,
+      { empty: 'No chapters reported.' },
+    ));
+    if (isEdit) {
+      const panel = editPanel('chapter', view.chapterEdit !== null && view.chapterEdit !== undefined ? `Edit Chapter ${view.chapterEdit + 1}` : 'Add Chapter');
+      const titleInput = textField('', 'Chapter title', 'Chapter title');
+      titleInput.id = 'chapter-title';
+      titleInput.maxLength = 120;
+      const startInput = textField('', 'Chapter start (seconds)', '0');
+      startInput.id = 'chapter-start';
+      startInput.type = 'number';
+      startInput.min = '0';
+      startInput.step = '0.001';
+      const editing = view.chapterEdit !== null && view.chapterEdit !== undefined;
+      if (editing && chapterList[view.chapterEdit]) {
+        titleInput.value = chapterList[view.chapterEdit].title || '';
+        startInput.value = String((chapterList[view.chapterEdit].start_ms || 0) / 1000);
+      }
+      panel.fields.append(titleInput, startInput, applyButton(editing ? 'chapter-update' : 'chapter-add', editing ? 'Update Chapter' : 'Add Chapter', editing ? 'Update chapter via /api/document/edit' : 'Add chapter via /api/document/edit'));
+      if (editing) {
+        const cancel = el('button', 'btn btn-ghost btn-xs', 'Cancel Edit');
+        cancel.type = 'button';
+        cancel.dataset.chapterCancel = '1';
+        panel.fields.append(cancel);
+      }
+      chapters.body.append(panel.panel);
+    }
     body.append(chapters.root);
   }
 
@@ -1511,8 +2261,89 @@
 
     const flags = inspSection('Flags', { actions: [] });
     flags.body.append(buildTable('FlagsTable', ['Flag', 'State', 'Details', 'Go'], rows, { empty: 'No flags reported.' }));
-    flags.body.append(el('p', 'insp-note', 'Engine session flags read from /api/state. Per-frame media flags and chapters are not reported by the native probes.'));
+    flags.body.append(el('p', 'insp-note', 'Engine session flags read from /api/state. Per-frame media flags are not reported by the native probes; document flags added below are session edits.'));
     body.append(flags.root);
+
+    const isEdit = view.inspectorMode === 'edit';
+    const flagList = Array.isArray(currentEdits().flags) ? currentEdits().flags : [];
+    const addSection = inspSection('Document Flags', { actions: [] });
+    const docRows = flagList.map((flag, i) => {
+      const go = el('button', 'btn btn-ghost btn-xs', 'Go');
+      go.type = 'button';
+      go.dataset.flagGo = String(i);
+      go.title = `Seek to flag "${flag.title || i + 1}"`;
+      const cells = [
+        flag.title || `Flag ${i + 1}`,
+        flag.details || '—',
+        formatDuration(isFiniteNumber(flag.start_ms) ? flag.start_ms : 0),
+        formatDuration(isFiniteNumber(flag.end_ms) ? flag.end_ms : 0),
+        flag.level || 'info',
+        go,
+      ];
+      if (isEdit) {
+        const wrap = el('span', 'row-actions');
+        const edit = el('button', 'row-btn', 'Edit');
+        edit.type = 'button';
+        edit.dataset.flagEdit = String(i);
+        edit.title = `Edit flag "${flag.title || i + 1}"`;
+        const remove = el('button', 'row-btn is-danger', 'Remove');
+        remove.type = 'button';
+        remove.dataset.flagRemove = String(i);
+        remove.title = `Remove flag "${flag.title || i + 1}"`;
+        wrap.append(edit, remove);
+        cells.push(wrap);
+      }
+      return cells;
+    });
+    addSection.body.append(buildTable(
+      'DocumentFlagsTable',
+      isEdit ? ['Title', 'Details', 'Start', 'End', 'Level', 'Go', 'Edit'] : ['Title', 'Details', 'Start', 'End', 'Level', 'Go'],
+      docRows,
+      { empty: 'No document flags reported.' },
+    ));
+    if (isEdit) {
+      const editing = view.flagEdit !== null && view.flagEdit !== undefined;
+      const panel = editPanel('flag', editing ? `Edit Flag ${view.flagEdit + 1}` : 'Add Flag');
+      const titleInput = textField('', 'Flag title', 'Flag title');
+      titleInput.id = 'flag-title';
+      titleInput.maxLength = 120;
+      const detailsInput = el('textarea');
+      detailsInput.id = 'flag-details';
+      detailsInput.rows = 2;
+      detailsInput.maxLength = 240;
+      detailsInput.placeholder = 'Details (optional)';
+      detailsInput.setAttribute('aria-label', 'Flag details');
+      const startInput = textField('', 'Flag start (seconds)', '0');
+      startInput.id = 'flag-start';
+      startInput.type = 'number';
+      startInput.min = '0';
+      startInput.step = '0.001';
+      const endInput = textField('', 'Flag end (seconds)', '0');
+      endInput.id = 'flag-end';
+      endInput.type = 'number';
+      endInput.min = '0';
+      endInput.step = '0.001';
+      const levelSelect = selectField('Flag level', [['info', 'Info'], ['warning', 'Warning'], ['error', 'Error']], 'info');
+      levelSelect.id = 'flag-level';
+      if (editing && flagList[view.flagEdit]) {
+        const cur = flagList[view.flagEdit];
+        titleInput.value = cur.title || '';
+        detailsInput.value = cur.details || '';
+        startInput.value = String((cur.start_ms || 0) / 1000);
+        endInput.value = String((cur.end_ms || 0) / 1000);
+        levelSelect.value = cur.level || 'info';
+      }
+      panel.fields.append(titleInput, detailsInput, startInput, endInput, levelSelect,
+        applyButton(editing ? 'flag-update' : 'flag-add', editing ? 'Update Flag' : 'Add Flag', editing ? 'Update flag via /api/document/edit' : 'Add flag via /api/document/edit'));
+      if (editing) {
+        const cancel = el('button', 'btn btn-ghost btn-xs', 'Cancel Edit');
+        cancel.type = 'button';
+        cancel.dataset.flagCancel = '1';
+        panel.fields.append(cancel);
+      }
+      addSection.body.append(panel.panel);
+    }
+    body.append(addSection.root);
   }
 
   /* ------------------------------------------------------- analysis + panels */
@@ -1703,8 +2534,13 @@
         an.smoothingTimeConstant = 0.65;
       }
       // Main playback stays on the mono-path analyser (channel layout untouched).
+      // The DRC gain stage sits between the analyser and the destination so the
+      // Preferences ▸ Audio cut/boost/mode trim only affects the audible output.
+      const drcGain = ctx.createGain();
+      drcGain.gain.value = 1;
       source.connect(analyserMono);
-      analyserMono.connect(ctx.destination);
+      analyserMono.connect(drcGain);
+      drcGain.connect(ctx.destination);
       // Stereo split feeds L/R analysers; the zero-gain sink keeps them pulled
       // by the rendering graph without doubling the audible output.
       source.connect(splitter);
@@ -1716,11 +2552,12 @@
       analyserR.connect(sink);
       sink.connect(ctx.destination);
       view.audio = {
-        ctx, source, splitter, analyserL, analyserR, analyserMono,
+        ctx, source, splitter, analyserL, analyserR, analyserMono, drcGain,
         bufL: new Float32Array(analyserL.fftSize),
         bufR: new Float32Array(analyserR.fftSize),
         bufMono: new Float32Array(analyserMono.fftSize),
       };
+      applyAudioPrefs();
       return view.audio;
     } catch (_) {
       view.audio = null;
@@ -2560,39 +3397,94 @@
     updateExportArgsPreview();
   }
 
+  function exportPresetCodecText(preset) {
+    return {
+      copy: 'stream copy (no re-encode)',
+      'mp4-h264-aac': 'libx264 + aac',
+      'webm-vp9-opus': 'libvpx-vp9 + libopus',
+    }[preset] || preset;
+  }
+
+  function exportFormState() {
+    const doc = view.doc;
+    if (!doc) return { ok: false, error: 'Open a document before exporting.' };
+    if (view.exportBusy) return { ok: false, error: 'An export is already running.' };
+    const input = doc.path;
+    const output = $('export-output').value.trim();
+    const preset = $('export-preset').value;
+    if (!output) return { ok: false, error: 'Enter an output path.', focus: 'export-output' };
+    if (output.toLowerCase() === input.toLowerCase()) {
+      return { ok: false, error: 'Output path must differ from the input file.' };
+    }
+    const startRes = readOptionalSeconds('export-start');
+    if (startRes.error) return { ok: false, error: startRes.error };
+    const endRes = readOptionalSeconds('export-end');
+    if (endRes.error) return { ok: false, error: endRes.error };
+    if (isFiniteNumber(startRes.value) && isFiniteNumber(endRes.value) && endRes.value <= startRes.value) {
+      return { ok: false, error: 'End must be greater than Start.' };
+    }
+    const args = buildExportArgs(preset, startRes.value, endRes.value);
+    return { ok: true, doc, input, output, preset, start: startRes.value, end: endRes.value, args };
+  }
+
+  function exportSummaryLines(doc, state) {
+    const preset = state && state.preset ? state.preset : ($('export-preset') ? $('export-preset').value : view.prefs.exportPreset);
+    const targetExt = (state && state.output ? extOf(state.output) : exportOutputExt(preset, doc ? doc.path : '')).toUpperCase() || '—';
+    const container = doc
+      ? `${doc.format || 'media'}${doc['major brand'] ? ` · ${doc['major brand']}` : ''} → ${targetExt} · ${exportPresetLabel(preset)}`
+      : '—';
+    const vc = doc ? trackCount('video') : null;
+    const vcodec = doc ? (codecList('video codecs')[0] || doc.videoCodec || null) : null;
+    const video = doc
+      ? (vc ? `${vc} track(s)${vcodec ? ` · ${vcodec}` : ''} → ${exportPresetCodecText(preset)}` : 'No Video')
+      : '—';
+    const ac = doc ? trackCount('audio') : null;
+    const acodec = doc ? (codecList('audio codecs')[0] || (doc.format === 'WAV' ? 'PCM' : null)) : null;
+    const audio = doc
+      ? (ac ? `${ac} track(s)${acodec ? ` · ${acodec}` : ''} → ${preset === 'copy' ? 'stream copy' : 'aac / libopus'}` : 'No Audio')
+      : '—';
+    const sub = (doc && trackCount('subtitle')) ? trackCount('subtitle') : 0;
+    const start = state && isFiniteNumber(state.start) ? state.start : 0;
+    const end = state && isFiniteNumber(state.end) ? state.end : null;
+    const startTc = (currentEdits().subtitle && currentEdits().subtitle.start_timecode) || '00:00:00:00';
+    const timecode = doc
+      ? `${startTc} · start ${start > 0 ? `${start}s` : '0s (beginning)'}${end !== null ? ` · end ${end}s` : ' · end (full duration)'}${sub ? ` · ${sub} subtitle track(s)` : ''}`
+      : '—';
+    const findings = view.analysis && Array.isArray(view.analysis.findings)
+      ? view.analysis.findings.filter((f) => f && (f.severity === 'error' || f.severity === 'warning')).length : 0;
+    const restrictions = doc
+      ? `No container restrictions reported by probes${findings ? ` · ${findings} analysis warning(s)/error(s)` : ''}`
+      : 'No document';
+    return [
+      ['container', 'Container:', container],
+      ['video', 'Video:', video],
+      ['audio', 'Audio:', audio],
+      ['timecode', 'Timecode:', timecode],
+      ['restrictions', 'Restrictions:', restrictions],
+    ];
+  }
+
   function renderExportRows() {
     const box = $('export-rows');
     if (!box) return;
     box.replaceChildren();
-    const doc = view.doc;
-    let container = '—';
-    let video = '—';
-    let audio = '—';
-    let timecode = '—';
-    let restrictions = 'No document';
-    if (doc) {
-      container = [doc.format, doc['major brand']].filter(Boolean).join(' · ') || '—';
-      const vc = trackCount('video');
-      const vcodec = codecList('video codecs')[0];
-      video = vc ? `${vc} track(s)${vcodec ? ` · ${vcodec}` : ''}` : 'No Video';
-      const ac = trackCount('audio');
-      const acodec = codecList('audio codecs')[0] || (doc.format === 'WAV' ? 'PCM' : null);
-      audio = ac ? `${ac} track(s)${acodec ? ` · ${acodec}` : ''}` : 'No Audio';
-      timecode = '00:00:00:00';
-      restrictions = 'Not reported by probes';
-    }
-    const rows = [
-      ['Container:', container],
-      ['Video:', video],
-      ['Audio:', audio],
-      ['Timecode:', timecode],
-      ['Restrictions:', restrictions],
-    ];
-    for (const [label, value] of rows) {
+    const lines = exportSummaryLines(view.doc, view.doc ? {
+      preset: $('export-preset') ? $('export-preset').value : view.prefs.exportPreset,
+      start: readOptionalSeconds('export-start').value,
+      end: readOptionalSeconds('export-end').value,
+    } : null);
+    for (const [, label, value] of lines) {
       const row = el('div', 'export-row');
       row.append(el('span', 'export-label', label), el('span', 'export-value', value));
       box.append(row);
     }
+  }
+
+  function exportJobStateLabel(job) {
+    if (job.status === 'running') return 'Running…';
+    if (job.status === 'ok') return 'Done';
+    if (job.status === 'cancelled') return 'Cancelled';
+    return 'Error';
   }
 
   function renderExportJobs() {
@@ -2606,88 +3498,241 @@
       const empty = el('div', 'export-jobs-empty');
       empty.append(el('b', null, 'No export jobs.'), el('span', null, 'Started jobs appear here with their output path, size or error.'));
       box.append(empty);
+    } else {
+      for (const job of jobs) {
+        const row = el('div', `export-job is-${job.status}`);
+        const head = el('div', 'export-job-head');
+        head.append(
+          el('span', 'export-job-title', `Job #${job.id} · ${exportPresetLabel(job.preset)}`),
+          el('span', 'export-job-state', exportJobStateLabel(job)),
+        );
+        const out = el('div', 'export-job-path', `→ ${job.output}`);
+        const detail = el('div', 'export-job-detail');
+        if (job.status === 'running') detail.textContent = `ffmpeg ${job.args.join(' ')}`;
+        else if (job.status === 'ok') detail.textContent = isFiniteNumber(job.size) ? `Saved ${formatBytes(job.size)} (${job.size} bytes)` : 'Saved (size unavailable)';
+        else detail.textContent = job.error || (job.status === 'cancelled' ? 'Cancelled' : 'Export failed');
+        row.append(head, out, detail);
+        box.append(row);
+      }
+    }
+    renderExportProgress();
+  }
+
+  function renderExportProgress() {
+    const list = $('export-progress-list');
+    if (!list) return;
+    list.replaceChildren();
+    const jobs = view.exportJobs;
+    if (!jobs.length) {
+      list.append(el('div', 'export-progress-empty', 'No export jobs. Confirm an export from Export Details to start one.'));
       return;
     }
     for (const job of jobs) {
-      const row = el('div', `export-job is-${job.status}`);
-      const head = el('div', 'export-job-head');
-      head.append(
-        el('span', 'export-job-title', `Job #${job.id} · ${exportPresetLabel(job.preset)}`),
-        el('span', 'export-job-state', job.status === 'running' ? 'Running…' : job.status === 'ok' ? 'Done' : 'Error'),
-      );
-      const out = el('div', 'export-job-path', `→ ${job.output}`);
-      const detail = el('div', 'export-job-detail');
-      if (job.status === 'running') detail.textContent = `ffmpeg ${job.args.join(' ')}`;
-      else if (job.status === 'ok') detail.textContent = isFiniteNumber(job.size) ? `Saved ${formatBytes(job.size)} (${job.size} bytes)` : 'Saved (size unavailable)';
-      else detail.textContent = job.error || 'Export failed';
-      row.append(head, out, detail);
-      box.append(row);
+      const row = el('div', `export-progress-row is-${job.status}`);
+      const head = el('div', 'export-progress-head');
+      head.append(el('b', null, `Job #${job.id} · ${exportPresetLabel(job.preset)}`), el('span', null, exportJobStateLabel(job)));
+      const path = el('div', 'export-progress-path', job.output);
+      const msg = el('div', 'export-progress-msg');
+      if (job.status === 'running') msg.textContent = `ffmpeg ${job.args.join(' ')}`;
+      else if (job.status === 'ok') msg.textContent = isFiniteNumber(job.size) ? `Saved ${formatBytes(job.size)} (${job.size} bytes)` : 'Saved (size unavailable)';
+      else msg.textContent = job.error || (job.status === 'cancelled' ? 'Cancelled' : 'Export failed');
+      const bar = el('div', 'export-progress-bar');
+      bar.append(el('span'));
+      const actions = el('div', 'export-progress-actions');
+      if (job.status === 'running') {
+        const cancel = el('button', 'btn btn-ghost btn-xs', 'Cancel');
+        cancel.type = 'button';
+        cancel.dataset.exportCancel = String(job.id);
+        cancel.title = `Cancel export job #${job.id} (aborts the request)`;
+        actions.append(cancel);
+      }
+      if (job.status === 'ok' || job.status === 'error' || job.status === 'cancelled') {
+        const reveal = el('button', 'btn btn-ghost btn-xs', 'Reveal');
+        reveal.type = 'button';
+        reveal.dataset.exportReveal = String(job.id);
+        reveal.title = `Reveal ${job.output} in the file manager`;
+        actions.append(reveal);
+      }
+      row.append(head, path, msg, bar, actions);
+      list.append(row);
     }
   }
 
-  async function runExport() {
+  function openExportProgress() {
+    renderExportProgress();
+    openDialog('export-progress-dialog');
+  }
+
+  function openExportDetails() {
     const errorBox = $('export-error');
     hideBanner(errorBox);
-    const doc = view.doc;
-    if (!doc) {
-      showBanner(errorBox, 'Open a document before exporting.');
+    const state = exportFormState();
+    if (!state.ok) {
+      showBanner(errorBox, state.error);
+      if (state.focus && $(state.focus)) $(state.focus).focus();
+      setStatus(`Export details: ${state.error}`, 'error');
       return;
     }
-    if (view.exportBusy) return;
-    const input = doc.path;
-    const output = $('export-output').value.trim();
-    const preset = $('export-preset').value;
-    if (!output) {
-      showBanner(errorBox, 'Enter an output path.');
-      $('export-output').focus();
-      return;
+    view.exportConfirm = {
+      input: state.input, output: state.output, preset: state.preset,
+      start: state.start, end: state.end, args: state.args,
+    };
+    const box = $('export-confirm-rows');
+    box.replaceChildren();
+    const lines = exportSummaryLines(state.doc, state);
+    for (const [key, label, value] of lines) {
+      const row = el('div', 'export-confirm-row');
+      row.dataset.exportRow = key;
+      const edit = el('button', 'export-confirm-edit', 'Edit');
+      edit.type = 'button';
+      edit.dataset.exportEdit = key;
+      edit.title = `Edit ${label.replace(/:$/, '')} parameters in the Export dock`;
+      row.append(el('span', 'export-confirm-label', label), el('span', 'export-confirm-value', value), edit);
+      box.append(row);
     }
-    if (output.toLowerCase() === input.toLowerCase()) {
-      showBanner(errorBox, 'Output path must differ from the input file.');
-      return;
+    $('export-confirm-args').textContent = `ffmpeg -y -i "${state.input}" ${state.args.join(' ')} "${state.output}"`;
+    hideBanner($('export-details-error'));
+    openDialog('export-details-dialog');
+  }
+
+  function editExportRow(kind) {
+    const focusMap = {
+      container: 'export-output',
+      video: 'export-preset',
+      audio: 'export-preset',
+      timecode: 'export-start',
+      restrictions: 'export-end',
+    };
+    const hintMap = {
+      container: 'Output path and preset container',
+      video: 'Export preset video codec',
+      audio: 'Export preset audio codec',
+      timecode: 'Start / End trim fields',
+      restrictions: 'End trim field and Analysis warnings',
+    };
+    closeDialog('export-details-dialog');
+    openTool('export');
+    const target = $(focusMap[kind]);
+    if (target) {
+      target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      target.focus();
     }
-    const startRes = readOptionalSeconds('export-start');
-    if (startRes.error) {
-      showBanner(errorBox, startRes.error);
-      return;
-    }
-    const endRes = readOptionalSeconds('export-end');
-    if (endRes.error) {
-      showBanner(errorBox, endRes.error);
-      return;
-    }
-    if (isFiniteNumber(startRes.value) && isFiniteNumber(endRes.value) && endRes.value <= startRes.value) {
-      showBanner(errorBox, 'End must be greater than Start.');
-      return;
-    }
-    const args = buildExportArgs(preset, startRes.value, endRes.value);
+    setStatus(`Export Details ▸ Edit ${kind} — adjust ${hintMap[kind] || ''} in the Export dock.`, 'info');
+  }
+
+  async function runExport() {
+    openExportDetails();
+  }
+
+  function logTransfer(message) {
+    if (!view.prefs || !view.prefs.logTransfer) return;
+    if (typeof appendConsoleSystem === 'function') appendConsoleSystem(`Transfer ▸ ${message}`);
+  }
+
+  async function performExport(pending) {
+    const { input, output, preset, args } = pending;
     const id = ++view.exportSeq;
-    const job = { id, preset, input, output, args, status: 'running', size: null, error: '' };
+    const controller = new AbortController();
+    const job = {
+      id, preset, input, output, args,
+      status: 'running', size: null, error: '', cancelRequested: false,
+      startedAt: Date.now(), controller,
+    };
     view.exportJobs.unshift(job);
     view.exportBusy = true;
     updateExportControls();
     renderExportJobs();
+    openExportProgress();
     setStatus(`Export #${id} running — ${exportPresetLabel(preset)} → ${output}`, 'info');
+    logTransfer(`start #${id} ${preset} ${input} → ${output}`);
     try {
       const data = await fetchJson('/api/transcode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ input, output, args }),
+        signal: controller.signal,
       });
       job.status = 'ok';
       job.size = isFiniteNumber(data.size) ? data.size : null;
       setConnection('online', 'API online');
       setStatus(`Export #${id} complete → ${output}${job.size !== null ? ` (${formatBytes(job.size)})` : ''}`, 'ok');
+      logTransfer(`done #${id} ${output}${job.size !== null ? ` (${job.size} bytes)` : ''}`);
     } catch (err) {
-      job.status = 'error';
-      job.error = err.message;
-      setStatus(`Export #${id} failed: ${err.message}`, 'error');
-      if (err.status === undefined) setConnection('offline', 'API offline');
+      if (job.cancelRequested || (err && err.name === 'AbortError')) {
+        job.status = 'cancelled';
+        job.error = 'Cancelled by user';
+        setStatus(`Export #${id} cancelled — ${output}`, 'info');
+        logTransfer(`cancelled #${id} ${output}`);
+      } else {
+        job.status = 'error';
+        job.error = err.message;
+        setStatus(`Export #${id} failed: ${err.message}`, 'error');
+        logTransfer(`error #${id} ${output}: ${err.message}`);
+        if (err.status === undefined) setConnection('offline', 'API offline');
+      }
     } finally {
+      job.controller = null;
       view.exportBusy = false;
       updateExportControls();
       renderExportJobs();
     }
+  }
+
+  function confirmExportDetails() {
+    const pending = view.exportConfirm;
+    if (!pending) {
+      closeDialog('export-details-dialog');
+      return;
+    }
+    if (view.exportBusy) {
+      showBanner($('export-details-error'), 'An export is already running.');
+      return;
+    }
+    closeDialog('export-details-dialog');
+    performExport(pending);
+  }
+
+  function cancelExportJob(id) {
+    const job = view.exportJobs.find((item) => item.id === id);
+    if (!job || job.status !== 'running') return;
+    job.cancelRequested = true;
+    job.status = 'cancelled';
+    job.error = 'Cancelled by user';
+    const controller = job.controller;
+    job.controller = null;
+    if (controller) {
+      try { controller.abort(); } catch (_) { /* ignore */ }
+    }
+    renderExportJobs();
+    setStatus(`Export #${id} cancelled — request aborted. The server-side ffmpeg process may still finish.`, 'info');
+  }
+
+  async function revealExportJob(id) {
+    const job = view.exportJobs.find((item) => item.id === id);
+    if (!job) return;
+    try {
+      const data = await postJson('/api/reveal', { path: job.output });
+      setStatus(`Revealed ${data.path || job.output} in ${baseName(data.directory || '') || 'the file manager'}.`, 'ok');
+    } catch (err) {
+      let copied = false;
+      try {
+        await copyText(job.output, 'output path');
+        copied = true;
+      } catch (_) {
+        copied = false;
+      }
+      setStatus(`Reveal failed: ${err.message}${copied ? ' — output path copied to clipboard' : ''}`, 'error');
+    }
+  }
+
+  function clearExportJobs() {
+    if (view.exportJobs.some((job) => job.status === 'running')) {
+      setStatus('Cannot clear while an export job is running.', 'error');
+      return;
+    }
+    view.exportJobs = [];
+    renderExportJobs();
+    setStatus('Export job list cleared.', 'info');
   }
 
   /* ------------------------------------------------------- stage + timeline */
@@ -2890,13 +3935,17 @@
     scrubber.disabled = !seekable;
     scrubber.title = seekable ? 'Seek within the loaded media' : 'Load a playable video/audio element to scrub';
     const canAudio = mediaSupportsAudio();
+    const audioLock = !!view.prefs.externalAudioLock;
     const muteBtn = $('t-mute');
-    muteBtn.disabled = !canAudio;
+    muteBtn.disabled = !canAudio || audioLock;
     const muted = !!(el && el.muted);
     muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
-    muteBtn.title = canAudio ? (muted ? 'Unmute player audio' : 'Mute player audio') : 'No playable audio element';
+    muteBtn.title = audioLock
+      ? 'Locked by Preferences ▸ Audio ▸ External audio lock'
+      : canAudio ? (muted ? 'Unmute player audio' : 'Mute player audio') : 'No playable audio element';
     const volume = $('volume');
-    volume.disabled = !canAudio;
+    volume.disabled = !canAudio || audioLock;
+    volume.title = audioLock ? 'Locked by Preferences ▸ Audio ▸ External audio lock' : 'Playback volume';
     if (canAudio && el) volume.value = String(Math.round((isFiniteNumber(el.volume) ? el.volume : 0.8) * 100));
     const playBtn = $('transport').querySelector('[data-cmd="play"]');
     if (playBtn) playBtn.classList.toggle('is-playing', isMediaPlaying());
@@ -3356,6 +4405,10 @@
   }
 
   function toggleMute() {
+    if (view.prefs && view.prefs.externalAudioLock) {
+      setStatus('External audio lock is on (Preferences ▸ Audio) — Mute and volume are locked.', 'error');
+      return;
+    }
     const el = mediaEl();
     if (!el) {
       setStatus('No playable audio element to mute.', 'error');
@@ -3438,6 +4491,24 @@
         break;
       case 'preferences':
         openPreferences();
+        break;
+      case 'new-test-signal':
+        openSignalDialog();
+        setStatus('New Test Signal — configure Video, Audio and Duration, then OK to render.', 'info');
+        break;
+      case 'add-metadata':
+        openAddMetadataDialog();
+        break;
+      case 'support-info':
+        openSupportDialog();
+        setStatus('Support Information — enter an optional case number, then Reveal.', 'info');
+        break;
+      case 'export-progress':
+        openExportProgress();
+        break;
+      case 'itunes-package':
+        openItunesMetadataDialog();
+        setStatus('iTunes Store Package — fill metadata and Continue to validate.', 'info');
         break;
       case 'copy-timecode': {
         const t = currentMediaTime();
@@ -3619,6 +4690,10 @@
       view.engineSignature = '';
       view.initialized = true;
       view.screen = 'workspace';
+      view.chapterEdit = null;
+      view.flagEdit = null;
+      view.edits = defaultEdits();
+      view.watchStamp = `${isFiniteNumber(payload.size) ? payload.size : ''}:${isFiniteNumber(payload['file modified unix']) ? payload['file modified unix'] : ''}`;
       addRecent(path);
       applyScreen();
       await refreshState();
@@ -3646,7 +4721,8 @@
       const doc = data.document_open ? data.document : null;
       const analysis = data.document_open ? data.analysis : null;
       const engine = data.engine || null;
-      const signature = JSON.stringify([doc, analysis]);
+      const edits = data.edits && typeof data.edits === 'object' ? data.edits : defaultEdits();
+      const signature = JSON.stringify([doc, analysis, edits]);
       const engineSignature = JSON.stringify(engine);
       const docChanged = signature !== view.stateSignature;
       const engineChanged = engineSignature !== view.engineSignature;
@@ -3665,6 +4741,11 @@
       view.doc = doc;
       view.analysis = analysis;
       view.engine = engine;
+      view.edits = edits;
+      if (doc && !view.watchStamp) {
+        view.watchStamp = `${isFiniteNumber(doc.size) ? doc.size : ''}:${isFiniteNumber(doc['file modified unix']) ? doc['file modified unix'] : ''}`;
+      }
+      if (!doc) view.watchStamp = '';
       const audioCount = trackCount('audio') || 0;
       if (view.selectedAudio >= audioCount) view.selectedAudio = 0;
       // A console `close window` removes the document: return to the Welcome screen.
@@ -3677,6 +4758,29 @@
       applyScreen();
     } catch (_) {
       setConnection('offline', 'API offline');
+    }
+  }
+
+  async function checkGrowingFile() {
+    if (!view.prefs.watchGrowing || view.watchBusy || !view.doc || view.screen !== 'workspace') return;
+    const path = view.doc.path;
+    if (!path) return;
+    view.watchBusy = true;
+    try {
+      const info = await fetchJson(`/api/watch?path=${encodeURIComponent(path)}`);
+      const stamp = `${isFiniteNumber(info.size) ? info.size : ''}:${isFiniteNumber(info.modified_unix) ? info.modified_unix : ''}`;
+      if (view.watchStamp && stamp !== view.watchStamp) {
+        const oldStamp = view.watchStamp;
+        view.watchStamp = stamp;
+        setStatus(`Growing file changed on disk (${oldStamp} → ${stamp}) — reloading ${baseName(path)}…`, 'info');
+        await inspectFile(path);
+      } else if (!view.watchStamp) {
+        view.watchStamp = stamp;
+      }
+    } catch (_) {
+      /* watch failures are silent; the file may be mid-rename or removed */
+    } finally {
+      view.watchBusy = false;
     }
   }
 
@@ -3787,6 +4891,79 @@
         applySessionEdit(apply);
         return;
       }
+      const docApply = event.target.closest('[data-doc-apply]');
+      if (docApply && !docApply.disabled) {
+        applyDocEdit(docApply);
+        return;
+      }
+      const metaRemove = event.target.closest('[data-metadata-remove]');
+      if (metaRemove && !metaRemove.disabled) {
+        const index = Number(metaRemove.dataset.metadataRemove);
+        documentEdit({ field: 'metadata', action: 'remove', index }, `Session metadata entry ${index + 1} removed`);
+        return;
+      }
+      const chapterGo = event.target.closest('[data-chapter-go]');
+      if (chapterGo) {
+        const chapter = (currentEdits().chapters || [])[Number(chapterGo.dataset.chapterGo)];
+        if (chapter && isFiniteNumber(chapter.start_ms)) {
+          const sec = chapter.start_ms / 1000;
+          if (seekTo(sec)) setStatus(`Chapter "${chapter.title || ''}" → ${formatTimecode(sec, fpsRate())}`, 'ok');
+          else setStatus(`Chapter "${chapter.title || ''}" at ${formatDuration(chapter.start_ms)} (no seekable player loaded)`, 'info');
+        }
+        return;
+      }
+      const chapterEdit = event.target.closest('[data-chapter-edit]');
+      if (chapterEdit) {
+        view.chapterEdit = Number(chapterEdit.dataset.chapterEdit);
+        renderInspector();
+        const input = $('chapter-title');
+        if (input) input.focus();
+        return;
+      }
+      const chapterRemove = event.target.closest('[data-chapter-remove]');
+      if (chapterRemove) {
+        const index = Number(chapterRemove.dataset.chapterRemove);
+        view.chapterEdit = null;
+        documentEdit({ field: 'chapter', action: 'remove', index }, `Chapter ${index + 1} removed`);
+        return;
+      }
+      const chapterCancel = event.target.closest('[data-chapter-cancel]');
+      if (chapterCancel) {
+        view.chapterEdit = null;
+        renderInspector();
+        return;
+      }
+      const flagGo = event.target.closest('[data-flag-go]');
+      if (flagGo) {
+        const flag = (currentEdits().flags || [])[Number(flagGo.dataset.flagGo)];
+        if (flag && isFiniteNumber(flag.start_ms)) {
+          const sec = flag.start_ms / 1000;
+          if (seekTo(sec)) setStatus(`Flag "${flag.title || ''}" → ${formatTimecode(sec, fpsRate())}`, 'ok');
+          else setStatus(`Flag "${flag.title || ''}" at ${formatDuration(flag.start_ms)} (no seekable player loaded)`, 'info');
+        }
+        return;
+      }
+      const flagEdit = event.target.closest('[data-flag-edit]');
+      if (flagEdit) {
+        view.flagEdit = Number(flagEdit.dataset.flagEdit);
+        renderInspector();
+        const input = $('flag-title');
+        if (input) input.focus();
+        return;
+      }
+      const flagRemove = event.target.closest('[data-flag-remove]');
+      if (flagRemove) {
+        const index = Number(flagRemove.dataset.flagRemove);
+        view.flagEdit = null;
+        documentEdit({ field: 'flag', action: 'remove', index }, `Flag ${index + 1} removed`);
+        return;
+      }
+      const flagCancel = event.target.closest('[data-flag-cancel]');
+      if (flagCancel) {
+        view.flagEdit = null;
+        renderInspector();
+        return;
+      }
       const markGo = event.target.closest('[data-mark-seek]');
       if (markGo && !markGo.disabled) {
         const key = markGo.dataset.markSeek;
@@ -3808,15 +4985,27 @@
     });
 
     $('inspector-body').addEventListener('change', (event) => {
+      const soloBox = event.target.closest('[data-audio-solo]');
+      if (soloBox) {
+        const index = Number(soloBox.dataset.audioSolo);
+        documentEdit({ field: 'audio', index, value: { solo: !!soloBox.checked } }, `Audio track ${index + 1} solo ${soloBox.checked ? 'on' : 'off'}`);
+        return;
+      }
       const box = event.target.closest('[data-audio-mute]');
       if (!box) return;
+      const index = Number(box.dataset.audioMute);
       const el = mediaEl();
-      if (!el) return;
-      el.muted = !!box.checked;
-      updateTransportState();
-      if (view.inspectorTab === 'audio') renderInspector();
-      if (view.overlays) renderOverlays();
-      setStatus(el.muted ? 'Audio muted from Inspector.' : 'Audio unmuted from Inspector.', 'info');
+      if (el && index === 0 && !view.prefs.externalAudioLock) {
+        el.muted = !!box.checked;
+        updateTransportState();
+        if (view.overlays) renderOverlays();
+      }
+      if (view.inspectorMode === 'edit') {
+        documentEdit({ field: 'audio', index, value: { mute: !!box.checked } }, `Audio track ${index + 1} mute ${box.checked ? 'on' : 'off'}`);
+      } else {
+        setStatus(el && el.muted ? 'Audio muted from Inspector.' : 'Audio unmuted from Inspector.', 'info');
+        if (view.inspectorTab === 'audio') renderInspector();
+      }
     });
 
     $('insp-export').addEventListener('click', (event) => {
@@ -4018,14 +5207,35 @@
     }
     const clear = $('export-clear');
     if (clear) {
-      clear.addEventListener('click', () => {
-        if (view.exportBusy) {
-          setStatus('Cannot clear while an export job is running.', 'error');
+      clear.addEventListener('click', clearExportJobs);
+    }
+    const progressOpen = $('export-progress-open');
+    if (progressOpen) progressOpen.addEventListener('click', openExportProgress);
+    const detailsCancel = $('export-details-cancel');
+    if (detailsCancel) detailsCancel.addEventListener('click', () => closeDialog('export-details-dialog'));
+    const detailsConfirm = $('export-details-confirm');
+    if (detailsConfirm) detailsConfirm.addEventListener('click', confirmExportDetails);
+    const confirmRows = $('export-confirm-rows');
+    if (confirmRows) {
+      confirmRows.addEventListener('click', (event) => {
+        const edit = event.target.closest('[data-export-edit]');
+        if (edit) editExportRow(edit.dataset.exportEdit);
+      });
+    }
+    const progressClose = $('export-progress-close');
+    if (progressClose) progressClose.addEventListener('click', () => closeDialog('export-progress-dialog'));
+    const progressClear = $('export-progress-clear');
+    if (progressClear) progressClear.addEventListener('click', clearExportJobs);
+    const progressList = $('export-progress-list');
+    if (progressList) {
+      progressList.addEventListener('click', (event) => {
+        const cancel = event.target.closest('[data-export-cancel]');
+        if (cancel) {
+          cancelExportJob(Number(cancel.dataset.exportCancel));
           return;
         }
-        view.exportJobs = [];
-        renderExportJobs();
-        setStatus('Export job list cleared.', 'info');
+        const reveal = event.target.closest('[data-export-reveal]');
+        if (reveal) revealExportJob(Number(reveal.dataset.exportReveal));
       });
     }
   }
@@ -4251,6 +5461,657 @@
     }
   }
 
+  /* ------------------------------------------------------ new test signal */
+
+  function readSignalForm() {
+    const num = (id) => {
+      const input = $(id);
+      if (!input) return NaN;
+      const raw = String(input.value).trim();
+      if (raw === '') return NaN;
+      return Number(raw);
+    };
+    const overlays = Array.from(document.querySelectorAll('.signal-overlays input[type="checkbox"]'))
+      .filter((box) => box.checked)
+      .map((box) => box.value);
+    return {
+      output: $('signal-output') ? $('signal-output').value.trim() : '',
+      video: {
+        width: num('signal-width'),
+        height: num('signal-height'),
+        frame_rate: Number($('signal-fps') ? $('signal-fps').value : NaN),
+        pixel_format: $('signal-pixfmt') ? $('signal-pixfmt').value : '',
+        field_order: $('signal-field') ? $('signal-field').value : '',
+        pixel_aspect_ratio: $('signal-par') ? $('signal-par').value.trim() : '',
+        color_space: $('signal-colorspace') ? $('signal-colorspace').value : '',
+        range: $('signal-range') ? $('signal-range').value : '',
+        transfer: $('signal-transfer') ? $('signal-transfer').value : '',
+        base_pattern: $('signal-pattern') ? $('signal-pattern').value : '',
+        matte: $('signal-matte') ? $('signal-matte').value : '',
+        overlays,
+        burn_in: $('signal-burnin') ? $('signal-burnin').value.trim() : '',
+      },
+      audio: {
+        include: $('signal-audio-include') ? $('signal-audio-include').checked : false,
+        sample_rate: num('signal-audio-rate'),
+        format: $('signal-audio-format') ? $('signal-audio-format').value : '',
+        channels: num('signal-audio-channels'),
+        content: $('signal-audio-content') ? $('signal-audio-content').value : '',
+        tone_frequency: num('signal-audio-tone'),
+        attenuation_db: num('signal-audio-atten'),
+      },
+      duration: {
+        hours: num('signal-hours'),
+        minutes: num('signal-minutes'),
+        seconds: num('signal-seconds'),
+        frames: num('signal-frames'),
+      },
+    };
+  }
+
+  function validateSignalForm(spec) {
+    const errors = [];
+    const isInt = (n) => Number.isInteger(n);
+    const output = String(spec.output || '').trim();
+    const ext = extOf(output);
+    const container = ['mp4', 'm4v', 'mov'].includes(ext) ? 'mp4' : ['ts', 'm2ts', 'mts'].includes(ext) ? 'mpegts' : ext === 'wav' ? 'wav' : null;
+    if (!output) errors.push('Output file is required.');
+    else if (output.includes('\0')) errors.push('Output file must not contain NUL bytes.');
+    else if (!container) errors.push('Output file must end in .mp4, .mov, .ts, .m2ts or .wav.');
+    const v = spec.video;
+    if (!isInt(v.width) || v.width < 16 || v.width > 7680 || v.width % 2 !== 0) errors.push('Width must be an even whole number between 16 and 7680.');
+    if (!isInt(v.height) || v.height < 16 || v.height > 4320 || v.height % 2 !== 0) errors.push('Height must be an even whole number between 16 and 4320.');
+    if (!Number.isFinite(v.frame_rate) || !SIGNAL_FPS.some((fps) => Math.abs(fps - v.frame_rate) < 0.001)) errors.push('Frame rate must be one of 23.976, 24, 25, 29.97, 30, 50, 59.94 or 60.');
+    if (!SIGNAL_PIXFMT.includes(v.pixel_format)) errors.push('Pixel format must be yuv420p, yuv422p or yuv444p.');
+    if (!SIGNAL_FIELD.includes(v.field_order)) errors.push('Field order must be progressive, tff or bff.');
+    const parMatch = /^(\d+)\s*:\s*(\d+)$/.exec(v.pixel_aspect_ratio || '');
+    if (!parMatch) errors.push('Pixel aspect ratio must look like "1:1" (two positive whole numbers).');
+    else {
+      const ph = Number(parMatch[1]);
+      const pv = Number(parMatch[2]);
+      if (!(ph >= 1 && ph <= 1000 && pv >= 1 && pv <= 1000)) errors.push('Pixel aspect ratio values must be between 1 and 1000.');
+    }
+    if (!SIGNAL_COLOR.includes(v.color_space)) errors.push('Color space must be bt709, bt601 or bt2020.');
+    if (!SIGNAL_RANGE.includes(v.range)) errors.push('Range must be limited or full.');
+    if (!SIGNAL_TRANSFER.includes(v.transfer)) errors.push('Transfer must be bt709, srgb, smpte2084 or arib-std-b67.');
+    if (!SIGNAL_PATTERNS.includes(v.base_pattern)) errors.push('Base pattern must be bars, gradient, checker or solid.');
+    if (!/^#[0-9a-fA-F]{6}$/.test(v.matte || '')) errors.push('Matte color must be a hex colour like #101820.');
+    if ((v.burn_in || '').length > 32) errors.push('Burn-in text must be 32 characters or fewer.');
+    if (Array.from(v.burn_in || '').some((ch) => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) > 126)) errors.push('Burn-in text must contain printable ASCII characters.');
+    if ((v.overlays || []).some((o) => !SIGNAL_OVERLAYS.includes(o))) errors.push('Overlays contain an unknown entry.');
+    const a = spec.audio;
+    if (!SIGNAL_RATES.includes(a.sample_rate)) errors.push('Audio sample rate is not supported.');
+    if (!SIGNAL_AUDIO_FORMATS.includes(a.format)) errors.push('Audio format must be pcm_s16le, pcm_s24le or pcm_f32le.');
+    if (!isInt(a.channels) || a.channels < 1 || a.channels > 8) errors.push('Audio channels must be between 1 and 8.');
+    if (!SIGNAL_AUDIO_CONTENTS.includes(a.content)) errors.push('Audio content must be tone, sweep, silence or noise.');
+    if (!Number.isFinite(a.tone_frequency) || a.tone_frequency < 20 || a.tone_frequency > 20000) errors.push('Tone frequency must be between 20 and 20000 Hz.');
+    if (!Number.isFinite(a.attenuation_db) || a.attenuation_db < 0 || a.attenuation_db > 60) errors.push('Attenuation must be between 0 and 60 dB.');
+    if (container === 'wav' && !a.include) errors.push('Audio must be included for WAV output.');
+    const d = spec.duration;
+    if (!isInt(d.hours) || d.hours < 0 || d.hours > 23) errors.push('Duration hours must be a whole number between 0 and 23.');
+    if (!isInt(d.minutes) || d.minutes < 0 || d.minutes > 59) errors.push('Duration minutes must be a whole number between 0 and 59.');
+    if (!isInt(d.seconds) || d.seconds < 0 || d.seconds > 59) errors.push('Duration seconds must be a whole number between 0 and 59.');
+    if (!isInt(d.frames) || d.frames < 0 || d.frames > 999) errors.push('Duration frames must be a whole number between 0 and 999.');
+    let totalFrames = 0;
+    let totalSeconds = 0;
+    if (!errors.length) {
+      const fps = v.frame_rate;
+      const base = d.hours * 3600 + d.minutes * 60 + d.seconds;
+      totalSeconds = base + d.frames / fps;
+      totalFrames = Math.round(base * fps) + d.frames;
+      if (totalFrames < 1) errors.push('Duration must be at least one frame.');
+      else if (totalSeconds > SIGNAL_MAX_SECONDS) errors.push(`Duration must not exceed ${SIGNAL_MAX_SECONDS} seconds.`);
+    }
+    return { errors, container, totalFrames, totalSeconds };
+  }
+
+  function syncSignalResolutionPreset() {
+    const preset = $('signal-res-preset');
+    if (!preset) return;
+    const current = `${$('signal-width').value}x${$('signal-height').value}`;
+    const match = Array.from(preset.options).find((option) => option.value === current);
+    preset.value = match ? current : 'custom';
+  }
+
+  function syncSignalOutputExt() {
+    const output = $('signal-output');
+    const container = $('signal-container');
+    if (!output || !container) return;
+    const raw = output.value.trim();
+    if (!raw) return;
+    const extMap = { mp4: 'mp4', ts: 'ts', wav: 'wav' };
+    const want = extMap[container.value] || 'mp4';
+    const dot = raw.lastIndexOf('.');
+    const slash = Math.max(raw.lastIndexOf('/'), raw.lastIndexOf('\\'));
+    if (dot > slash) output.value = `${raw.slice(0, dot)}.${want}`;
+    else output.value = `${raw}.${want}`;
+  }
+
+  function updateSignalValidation() {
+    const spec = readSignalForm();
+    const result = validateSignalForm(spec);
+    const box = $('signal-validation');
+    const ok = $('signal-ok');
+    const busy = !!view.signalBusy;
+    if (!box) return result;
+    box.classList.remove('is-error', 'is-ok');
+    if (result.errors.length) {
+      box.textContent = `${result.errors[0]}${result.errors.length > 1 ? ` (+${result.errors.length - 1} more)` : ''}`;
+      box.classList.add('is-error');
+    } else {
+      box.textContent = `${result.totalFrames} frame(s) · ${result.totalSeconds.toFixed(3)} s · ${spec.video.width}×${spec.video.height} ${spec.video.pixel_format} ${spec.video.frame_rate.toFixed(3)} fps · ${result.container.toUpperCase()}${spec.audio.include ? ` · audio ${spec.audio.sample_rate} Hz ${spec.audio.format} ${spec.audio.channels}ch ${spec.audio.content}` : ' · no audio'} · ${spec.video.overlays.length} overlay(s)`;
+      box.classList.add('is-ok');
+    }
+    if (ok) ok.disabled = busy || result.errors.length > 0;
+    return result;
+  }
+
+  function openSignalDialog() {
+    const dialog = $('signal-dialog');
+    if (!dialog) return;
+    hideBanner($('signal-error'));
+    const output = $('signal-output');
+    if (output) {
+      const container = $('signal-container') ? $('signal-container').value : 'mp4';
+      const ext = { mp4: 'mp4', ts: 'ts', wav: 'wav' }[container] || 'mp4';
+      const dir = view.doc && view.doc.path ? dirName(view.doc.path) : '';
+      if (!output.value.trim()) output.value = joinPath(dir, `testsignal.${ext}`);
+    }
+    syncSignalResolutionPreset();
+    updateSignalValidation();
+    openDialog(dialog);
+    const first = $('signal-output');
+    if (first) first.focus();
+  }
+
+  async function submitSignal(event) {
+    if (event) event.preventDefault();
+    if (view.signalBusy) return;
+    hideBanner($('signal-error'));
+    const spec = readSignalForm();
+    const result = validateSignalForm(spec);
+    if (result.errors.length) {
+      updateSignalValidation();
+      showBanner($('signal-error'), result.errors[0]);
+      return;
+    }
+    const ok = $('signal-ok');
+    view.signalBusy = true;
+    if (ok) { ok.disabled = true; ok.textContent = 'Generating…'; }
+    try {
+      const data = await postJson('/api/test-signal', spec);
+      closeDialog('signal-dialog');
+      setConnection('online', 'API online');
+      setStatus(`Test signal written — ${data.output} (${data.container || result.container}, ${formatBytes(data.size)}, ${data.frames || 0} frame(s))`, 'ok');
+      await inspectFile(data.output || spec.output);
+    } catch (err) {
+      showBanner($('signal-error'), err.message);
+      setStatus(`Test signal failed: ${err.message}`, 'error');
+      if (err.status === undefined) setConnection('offline', 'API offline');
+    } finally {
+      view.signalBusy = false;
+      if (ok) { ok.textContent = 'OK'; }
+      updateSignalValidation();
+    }
+  }
+
+  function bindSignalDialog() {
+    const form = $('signal-form');
+    if (!form) return;
+    form.addEventListener('submit', submitSignal);
+    $('signal-cancel').addEventListener('click', () => closeDialog('signal-dialog'));
+    for (const button of document.querySelectorAll('[data-signal-toggle]')) {
+      button.addEventListener('click', () => {
+        const name = button.dataset.signalToggle;
+        const body = $(`signal-${name}-body`);
+        const open = button.getAttribute('aria-expanded') !== 'false';
+        button.setAttribute('aria-expanded', open ? 'false' : 'true');
+        if (body) body.hidden = open;
+      });
+    }
+    const preset = $('signal-res-preset');
+    if (preset) {
+      preset.addEventListener('change', () => {
+        if (preset.value !== 'custom') {
+          const [w, h] = preset.value.split('x');
+          $('signal-width').value = w;
+          $('signal-height').value = h;
+        }
+        updateSignalValidation();
+      });
+    }
+    for (const id of ['signal-width', 'signal-height']) {
+      const input = $(id);
+      if (input) input.addEventListener('input', syncSignalResolutionPreset);
+    }
+    const container = $('signal-container');
+    if (container) container.addEventListener('change', syncSignalOutputExt);
+    form.addEventListener('input', () => {
+      hideBanner($('signal-error'));
+      updateSignalValidation();
+    });
+    form.addEventListener('change', () => {
+      hideBanner($('signal-error'));
+      updateSignalValidation();
+    });
+  }
+
+  /* ------------------------------- add metadata, support, iTunes dialogs */
+
+  function openAddMetadataDialog() {
+    if (!view.doc) {
+      setStatus('Open a document before adding metadata.', 'error');
+      return;
+    }
+    hideBanner($('add-metadata-error'));
+    $('add-metadata-name').value = '';
+    $('add-metadata-key').value = '';
+    $('add-metadata-value').value = '';
+    openDialog('add-metadata-dialog');
+    $('add-metadata-name').focus();
+  }
+
+  async function submitAddMetadata(event) {
+    if (event) event.preventDefault();
+    hideBanner($('add-metadata-error'));
+    const name = $('add-metadata-name').value.trim();
+    const key = $('add-metadata-key').value.trim();
+    const value = $('add-metadata-value').value.trim();
+    if (!name) {
+      showBanner($('add-metadata-error'), 'Name is required.');
+      $('add-metadata-name').focus();
+      return;
+    }
+    const button = $('add-metadata-add');
+    button.disabled = true;
+    const ok = await documentEdit({
+      field: 'metadata',
+      action: 'add',
+      value: key ? { name, key, value } : { name, value },
+    }, `Metadata added: ${name}`);
+    button.disabled = false;
+    if (ok) {
+      closeDialog('add-metadata-dialog');
+    } else {
+      showBanner($('add-metadata-error'), 'Add metadata failed — see the status strip for details.');
+    }
+  }
+
+  function bindMetadataDialog() {
+    const form = $('add-metadata-form');
+    if (!form) return;
+    form.addEventListener('submit', submitAddMetadata);
+    $('add-metadata-cancel').addEventListener('click', () => closeDialog('add-metadata-dialog'));
+    $('add-metadata-key').addEventListener('input', () => {
+      if ($('add-metadata-key').value.trim()) $('add-metadata-key').dataset.touched = '1';
+    });
+  }
+
+  function buildSupportReport() {
+    const doc = view.doc;
+    const report = {
+      kind: 'opensight support information',
+      generated: new Date().toISOString(),
+      case_number: ($('support-case') ? $('support-case').value.trim() : '') || null,
+      product: 'OpenSight',
+      version: view.version,
+      user_agent: navigator.userAgent,
+      preferences: view.prefs,
+      document_open: !!doc,
+      document: doc ? {
+        path: doc.path,
+        format: doc.format,
+        size: doc.size,
+        estimated_duration_ms: estDurationMs(),
+        track_counts: {
+          video: trackCount('video'),
+          audio: trackCount('audio'),
+          subtitles: trackCount('subtitle'),
+        },
+        video_colour: Array.isArray(doc.videoColour) ? doc.videoColour : null,
+        audio_tracks: Array.isArray(doc.audioTracks) ? doc.audioTracks : null,
+        subtitle_codecs: Array.isArray(doc.subtitleCodecs) ? doc.subtitleCodecs : null,
+      } : null,
+      edits: currentEdits(),
+      analysis: view.analysis,
+      engine: view.engine,
+    };
+    return JSON.stringify(report, null, 2);
+  }
+
+  function revealSupportInfo() {
+    const text = buildSupportReport();
+    const pre = $('support-output');
+    pre.textContent = text;
+    pre.hidden = false;
+    const findings = view.analysis && Array.isArray(view.analysis.findings) ? view.analysis.findings.length : 0;
+    $('support-status').textContent = `Revealed ${text.length} characters · ${view.doc ? 'document attached' : 'no document'} · ${findings} analysis finding(s)`;
+    setStatus('Support Information revealed — local report only; nothing was uploaded.', 'info');
+  }
+
+  function openSupportDialog() {
+    const dialog = $('support-dialog');
+    if (!dialog) return;
+    $('support-output').hidden = true;
+    $('support-output').textContent = '';
+    $('support-status').textContent = '';
+    openDialog(dialog);
+    $('support-case').focus();
+  }
+
+  function bindSupportDialog() {
+    const reveal = $('support-reveal');
+    if (reveal) reveal.addEventListener('click', revealSupportInfo);
+    const copy = $('support-copy');
+    if (copy) {
+      copy.addEventListener('click', () => {
+        if ($('support-output').hidden) revealSupportInfo();
+        copyText($('support-output').textContent, 'support information');
+      });
+    }
+    const close = $('support-close');
+    if (close) close.addEventListener('click', () => closeDialog('support-dialog'));
+  }
+
+  function populateItunesProfiles() {
+    for (const id of ['itunes-profile', 'itunes-validation-profile']) {
+      const select = $(id);
+      if (!select) continue;
+      const current = select.value;
+      select.replaceChildren();
+      for (const profile of ITUNES_PROFILES) {
+        const option = el('option', null, profile.name);
+        option.value = String(profile.tag);
+        select.append(option);
+      }
+      select.value = ITUNES_PROFILES.some((p) => String(p.tag) === current) ? current : '8';
+    }
+  }
+
+  function openItunesMetadataDialog() {
+    const dialog = $('itunes-metadata-dialog');
+    if (!dialog) return;
+    hideBanner($('itunes-metadata-error'));
+    populateItunesProfiles();
+    if (view.doc && view.doc.path) {
+      const assetPath = $('itunes-asset-path');
+      if (!assetPath.value.trim()) assetPath.value = view.doc.path;
+      const primaryName = $('itunes-primary-name');
+      if (!primaryName.value.trim() || primaryName.value.trim() === 'primary.mov') {
+        primaryName.value = baseName(view.doc.path) || 'primary.mov';
+      }
+    }
+    openDialog(dialog);
+    $('itunes-package-name').focus();
+  }
+
+  function collectItunesMetadata() {
+    return {
+      package_name: $('itunes-package-name').value.trim(),
+      provider: $('itunes-provider').value.trim(),
+      locale: $('itunes-locale').value.trim(),
+      title: $('itunes-title').value.trim(),
+      title_locale: $('itunes-title-locale').value.trim(),
+      vendor_id: $('itunes-vendor-id').value.trim(),
+      asset_type: $('itunes-asset-type').value,
+      preview_territory: $('itunes-territory').value.trim(),
+      metadata_language: $('itunes-metadata-lang').value.trim(),
+      primary_asset_locale: $('itunes-primary-locale').value.trim(),
+      primary_asset_name: $('itunes-primary-name').value.trim(),
+      profile: Number($('itunes-profile').value),
+      asset_path: $('itunes-asset-path').value.trim(),
+      timecode_format: $('itunes-timecode-format').value,
+      out_dir: $('itunes-out-dir').value.trim(),
+    };
+  }
+
+  function buildItunesMedia(doc) {
+    if (!doc) return null;
+    const edits = currentEdits();
+    const cedit = edits.color || {};
+    const vt = Array.isArray(doc.videoTracks) && doc.videoTracks[0] && typeof doc.videoTracks[0] === 'object' ? doc.videoTracks[0] : null;
+    const colour = videoColourInfo(doc, 0);
+    const ext = extOf(doc.path);
+    const containerMap = {
+      'ISO-BMFF': ext === 'mov' ? 'QuickTime MOV' : 'MP4',
+      'MPEG-TS': 'MPEG-2 Transport Stream',
+      'MPEG-PS': 'MPEG-2 Program Stream',
+      'Matroska': 'Matroska',
+      'AVI': 'AVI',
+      'WAV': 'WAV',
+      'MXF': 'MXF',
+      'ASF': 'ASF',
+      'GXF': 'GXF',
+    };
+    const media = {};
+    if (doc.format) media.container = containerMap[doc.format] || doc.format;
+    const vc = trackCount('video');
+    if (vc !== null) media.has_video = vc > 0;
+    const ac = trackCount('audio');
+    if (ac !== null) media.has_audio = ac > 0;
+    const vcodec = codecList('video codecs')[0] || doc.videoCodec || (vt && vt.codec) || null;
+    if (vcodec) media.video_codec = vcodec;
+    const width = (vt && isFiniteNumber(vt.width) && vt.width) || (isFiniteNumber(doc.width) && doc.width) || null;
+    const height = (vt && isFiniteNumber(vt.height) && vt.height) || (isFiniteNumber(doc.height) && doc.height) || null;
+    if (width) media.width = width;
+    if (height) media.height = height;
+    if (doc.video && isFiniteNumber(doc.video.width) && !media.width) media.width = doc.video.width;
+    if (doc.video && isFiniteNumber(doc.video.height) && !media.height) media.height = doc.video.height;
+    const ev = engineVideo();
+    if (ev) { media.crop_top = ev.crop_top || 0; media.crop_bottom = ev.crop_bottom || 0; }
+    const parEdit = edits.pixel_aspect_ratio;
+    const par = parEdit && isFiniteNumber(parEdit.h) && isFiniteNumber(parEdit.v) ? `${parEdit.h}:${parEdit.v}` : (vt && vt.pixelAspect && isFiniteNumber(vt.pixelAspect.hSpacing) ? `${vt.pixelAspect.hSpacing}:${vt.pixelAspect.vSpacing}` : null);
+    if (par) media.pixel_aspect_ratio = par;
+    if (width && height) {
+      const gcd = (a, b) => (b === 0 ? a : gcd(b, a % b));
+      const g = gcd(Math.round(width), Math.round(height)) || 1;
+      const rw = Math.round(width / g);
+      const rh = Math.round(height / g);
+      if (rw <= 64 && rh <= 64) media.display_aspect_ratio = `${rw}:${rh}`;
+    }
+    if (vt && vt.chromaSubsampling) media.chroma_subsampling = vt.chromaSubsampling;
+    let colorspace = null;
+    if (cedit.matrix === 'bt709') colorspace = 'BT.709';
+    else if (cedit.matrix === 'bt601') colorspace = 'BT.601';
+    else if (cedit.matrix === 'bt2020nc' || cedit.matrix === 'bt2020c') colorspace = 'BT.2020';
+    else if (colour) {
+      const names = `${colour.primariesName || ''} ${colour.matrixName || ''} ${colour.transferName || ''}`;
+      if (/709/.test(names)) colorspace = 'BT.709';
+      else if (/601|170/.test(names)) colorspace = 'BT.601';
+      else if (/2020/.test(names)) colorspace = 'BT.2020';
+    }
+    if (colorspace) media.colorspace = colorspace;
+    const fps = docFps(doc);
+    if (isFiniteNumber(fps) && fps > 0) media.frame_rate = Math.round(fps * 1000) / 1000;
+    if (vt && vt.field && vt.field.fieldOrder) media.scan_order = vt.field.fieldOrder === 1 ? 'progressive' : 'interlaced';
+    else media.scan_order = 'progressive';
+    const audioTracks = Array.isArray(doc.audioTracks) ? doc.audioTracks : [];
+    if (audioTracks.length) {
+      media.audio = audioTracks.map((t, i) => {
+        const entry = { label: String(t.track || i + 1), codec: t.codec || 'Linear PCM' };
+        const ch = isFiniteNumber(t.channels) ? t.channels : (isFiniteNumber(doc.channels) ? doc.channels : null);
+        if (ch) entry.channels = ch;
+        const sr = isFiniteNumber(t.sampleRate) ? t.sampleRate : (isFiniteNumber(doc['sample rate']) ? doc['sample rate'] : null);
+        if (sr) entry.sample_rate = sr;
+        const bits = isFiniteNumber(t.bitsPerSample) ? t.bitsPerSample : (isFiniteNumber(t.sampleSize) ? t.sampleSize : (isFiniteNumber(doc['bits per sample']) ? doc['bits per sample'] : null));
+        if (bits) entry.bit_depth = bits;
+        return entry;
+      });
+    } else if (doc.format === 'WAV' || isFiniteNumber(doc['sample rate'])) {
+      media.audio = [{
+        label: '1',
+        codec: 'Linear PCM',
+        channels: isFiniteNumber(doc.channels) ? doc.channels : 1,
+        sample_rate: isFiniteNumber(doc['sample rate']) ? doc['sample rate'] : 48000,
+        bit_depth: isFiniteNumber(doc['bits per sample']) ? doc['bits per sample'] : 16,
+      }];
+    }
+    const subCodecs = codecList('subtitleCodecs').length ? codecList('subtitleCodecs') : codecList('subtitle codecs');
+    if (subCodecs.length) media.subtitles = subCodecs;
+    if (edits.chapters.length) {
+      media.chapters = edits.chapters.map((chapter) => ({
+        title: chapter.title || '',
+        start_frame: Math.round(((chapter.start_ms || 0) / 1000) * fpsRate()),
+      }));
+    }
+    return media;
+  }
+
+  async function runItunesValidation() {
+    const draft = view.itunesDraft;
+    if (!draft) return;
+    const profile = Number($('itunes-validation-profile').value);
+    const pkg = {
+      package_name: draft.package_name,
+      asset_type: draft.asset_type,
+      provider_name: draft.provider,
+      preview_territory: draft.preview_territory,
+      metadata_language: draft.metadata_language,
+      primary_asset_locale: draft.primary_asset_locale,
+      primary_asset_name: draft.primary_asset_name,
+      profile,
+    };
+    const body = { package: pkg };
+    const media = buildItunesMedia(view.doc);
+    if (media) body.media = media;
+    hideBanner($('itunes-validation-error'));
+    $('itunes-validation-summary').textContent = 'Validating package metadata…';
+    $('itunes-validation-continue').disabled = true;
+    $('itunes-build-result').hidden = true;
+    try {
+      const report = await postJson('/api/itunes/validate', body);
+      view.itunesReport = report;
+      renderItunesValidation(report);
+      setStatus(`iTunes validation — ${report.summary || (report.ok ? 'no problems found.' : 'problems found.')}`, report.ok ? 'ok' : 'info');
+    } catch (err) {
+      view.itunesReport = null;
+      $('itunes-validation-summary').textContent = 'Validation failed.';
+      $('itunes-errors-table').replaceChildren();
+      showBanner($('itunes-validation-error'), err.message);
+      setStatus(`iTunes validation failed: ${err.message}`, 'error');
+    }
+  }
+
+  function renderItunesValidation(report) {
+    const summary = $('itunes-validation-summary');
+    summary.textContent = `${report.summary || '0 problems found.'}${report.profile ? ` · Profile: ${report.profile.name}` : ''} · ${report.media_checked ? 'document media summary checked' : 'no media summary'}`;
+    const box = $('itunes-errors-table');
+    box.replaceChildren();
+    const violations = Array.isArray(report.violations) ? report.violations : [];
+    if (!violations.length) {
+      box.append(el('div', 'itunes-errors-ok', 'No validation errors — the package metadata is valid for this profile.'));
+    } else {
+      const rows = violations.map((v) => {
+        const sev = el('span', `sev-${v.severity || 'error'}`, String(v.severity || 'error').toUpperCase());
+        return [sev, v.id || '—', v.message || ''];
+      });
+      box.append(buildTable('iTunesValidationTable', ['Severity', 'Rule', 'Description'], rows, { className: 'itunes-errors-table', empty: 'No validation errors.' }));
+    }
+    const build = $('itunes-validation-continue');
+    const ok = report.ok === true && violations.length === 0;
+    build.disabled = !ok;
+    build.title = ok ? 'Build the .itmsp package folder via /api/itunes/build' : 'Resolve the validation errors or choose another profile before building';
+    const pre = $('itunes-build-result');
+    pre.hidden = true;
+    pre.textContent = '';
+  }
+
+  async function continueItunesMetadata(event) {
+    if (event) event.preventDefault();
+    hideBanner($('itunes-metadata-error'));
+    const draft = collectItunesMetadata();
+    const missing = [];
+    if (!draft.package_name) missing.push('Package name');
+    if (!draft.provider) missing.push('Provider name');
+    if (!draft.locale) missing.push('Locale');
+    if (!draft.primary_asset_name) missing.push('Primary Asset Name');
+    if (!draft.asset_path) missing.push('Primary asset file');
+    if (missing.length) {
+      showBanner($('itunes-metadata-error'), `${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} required.`);
+      return;
+    }
+    view.itunesDraft = draft;
+    closeDialog('itunes-metadata-dialog');
+    populateItunesProfiles();
+    $('itunes-validation-profile').value = String(draft.profile);
+    openDialog('itunes-validation-dialog');
+    await runItunesValidation();
+  }
+
+  async function buildItunesPackage() {
+    const draft = view.itunesDraft;
+    if (!draft) return;
+    const button = $('itunes-validation-continue');
+    // The validator accepts territory names such as "Worldwide (WW)"; the package
+    // builder expects the two-letter code (or an empty value -> WW default).
+    const territoryMatch = /\(([A-Za-z]{2})\)\s*$/.exec(draft.preview_territory || '');
+    const territoryCode = territoryMatch ? territoryMatch[1].toUpperCase() : (draft.preview_territory || '').trim();
+    const asset = {
+      type: draft.asset_type === 'Preview' ? 'preview' : 'full',
+      path: draft.asset_path,
+      locale: draft.metadata_language,
+    };
+    if (territoryCode) asset.territory = territoryCode;
+    const spec = {
+      name: draft.package_name,
+      provider: draft.provider,
+      locale: draft.locale,
+      timecode_format: draft.timecode_format,
+      assets: [asset],
+    };
+    if (draft.title) spec.title = draft.title;
+    if (draft.title_locale) spec.title_locale = draft.title_locale;
+    if (draft.vendor_id) spec.vendor_id = draft.vendor_id;
+    if (draft.out_dir) spec.out_dir = draft.out_dir;
+    hideBanner($('itunes-validation-error'));
+    button.disabled = true;
+    button.textContent = 'Building…';
+    try {
+      const result = await postJson('/api/itunes/build', spec);
+      view.itunesBuild = result;
+      const pre = $('itunes-build-result');
+      pre.hidden = false;
+      const lines = [
+        `Package built: ${result.package_dir || '(see result)'}`,
+        `metadata.xml: ${result.metadata_xml ? `${String(result.metadata_xml).length} bytes` : 'not reported'}`,
+      ];
+      if (Array.isArray(result.files)) lines.push(`Files: ${result.files.length}`);
+      if (Array.isArray(result.warnings) && result.warnings.length) {
+        lines.push(`Warnings (${result.warnings.length}):`, ...result.warnings.map((w) => `- ${w}`));
+      } else {
+        lines.push('No warnings.');
+      }
+      pre.textContent = lines.join('\n');
+      setStatus(`iTunes package built — ${result.package_dir || draft.package_name}`, 'ok');
+    } catch (err) {
+      showBanner($('itunes-validation-error'), err.message);
+      setStatus(`iTunes build failed: ${err.message}`, 'error');
+    } finally {
+      button.textContent = 'Build Package';
+      button.disabled = !(view.itunesReport && view.itunesReport.ok);
+    }
+  }
+
+  function bindItunesDialogs() {
+    const metaForm = $('itunes-metadata-form');
+    if (metaForm) metaForm.addEventListener('submit', continueItunesMetadata);
+    const metaCancel = $('itunes-metadata-cancel');
+    if (metaCancel) metaCancel.addEventListener('click', () => closeDialog('itunes-metadata-dialog'));
+    const valProfile = $('itunes-validation-profile');
+    if (valProfile) {
+      valProfile.addEventListener('change', () => {
+        if (view.itunesDraft) view.itunesDraft.profile = Number(valProfile.value);
+        runItunesValidation();
+      });
+    }
+    const valRevalidate = $('itunes-validation-revalidate');
+    if (valRevalidate) valRevalidate.addEventListener('click', runItunesValidation);
+    const valCancel = $('itunes-validation-cancel');
+    if (valCancel) valCancel.addEventListener('click', () => closeDialog('itunes-validation-dialog'));
+    const valContinue = $('itunes-validation-continue');
+    if (valContinue) valContinue.addEventListener('click', buildItunesPackage);
+  }
+
   /* --------------------------------------------------------------------- init */
 
   function init() {
@@ -4265,6 +6126,10 @@
     bindTransport();
     bindExport();
     bindPreferences();
+    bindSignalDialog();
+    bindMetadataDialog();
+    bindSupportDialog();
+    bindItunesDialogs();
     bindConsole();
     bindHdr();
     renderWorkspace();
@@ -4273,6 +6138,9 @@
     runHdr();
     window.setInterval(() => {
       if (!document.hidden) refreshState();
+    }, POLL_MS);
+    window.setInterval(() => {
+      if (!document.hidden) checkGrowingFile();
     }, POLL_MS);
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) refreshState();

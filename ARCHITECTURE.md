@@ -12,11 +12,21 @@
   validation strings, territory catalog, package-field checks, `validate_package`.
 - `src/analysis.rs` — analysis providers (`container-sanity`, `conflicts`, `missing-subtitle`),
   the 20 documented conflict specs and `conflict_schema_json`.
+- `src/signal.rs` — native test-signal renderer (base patterns, frame counter, moving
+  rectangle, noise, random rectangles, picture-properties panel, timecode/burn-in text)
+  with PCM WAV writer and FFmpeg `libx264`/`aac` encode to MP4/MOV or MPEG-TS;
+  exposed as `POST /api/test-signal` (New Test Signal dialog).
 - `src/ui.rs` + `ui/` — embedded Web GUI (`index.html`, `app.js`, `style.css` via
   `include_str!`) and a std-only loopback HTTP server: `GET /`, `/ui/app.js`, `/ui/style.css`,
-  `/api/state`, `/api/conflicts/schema`; `POST /api/inspect`, `/api/command`, `/api/hdr`,
-  `/api/loudness`, `/api/itunes/validate`, `/api/itunes/build`, `/api/properties/editability`,
-  `/api/transcode` (optional `tone_map` runs the CPU half-float LUT over FFmpeg rawvideo frames).
+  `/api/state`, `/api/conflicts/schema`, `/api/itunes/rules`, `/api/watch?path=...`;
+  `POST /api/inspect`, `/api/command`, `/api/hdr`, `/api/loudness`,
+  `/api/itunes/validate`, `/api/itunes/build`, `/api/properties/editability`,
+  `/api/test-signal`, `/api/document/edit` (session edits: crop/resize via Engine plus
+  clean aperture, PAR, colour values, video language, audio mute/solo/language, subtitle
+  fields, trim, chapters, flags, user metadata), `/api/reveal` (OS file-manager reveal,
+  `dry_run` supported), `/api/transcode` (optional `tone_map` runs the CPU half-float LUT
+  over FFmpeg rawvideo frames).
+  `/api/state` also carries `"edits"` (session document edits, reset on new inspection).
   Request bodies are capped,
   one thread per connection, `Connection: close`, CSP `default-src 'none'` (self-only assets).
   `/api/state` also carries an `engine` session summary (document video props, track labels,
