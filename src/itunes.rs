@@ -132,7 +132,7 @@ pub struct RuleSpec {
     pub message: &'static str,
     /// Literal text exactly as printed in the evidence file.
     pub evidence_text: &'static str,
-    /// String offset in `Switch.exe` as listed in the evidence.
+    /// String offset in `the original executable` as listed in the evidence.
     pub offset: u32,
     /// Evidence group (`summary`, `presence`, `audio-basic`, `audio-skip`,
     /// `audio-limits`, `audio-layout`, `chapter-subtitle`, `music-video`, `hd-tv-film`).
@@ -144,7 +144,7 @@ pub struct RuleSpec {
     pub expanded: bool,
 }
 
-/// All 69 validation strings documented in §2.4, ordered by `Switch.exe` offset.
+/// All 69 validation strings documented in §2.4, ordered by `the original executable` offset.
 pub const RULES: [RuleSpec; 69] = [
     RuleSpec { id: "summary-one-problem", message: "1 problem found.", evidence_text: "1 problem found.", offset: 7727392, group: "summary", severity: Severity::Info, expanded: false },
     RuleSpec { id: "summary-n-problems", message: "%1$d problems found.", evidence_text: "%1$d problems found.", offset: 7727416, group: "summary", severity: Severity::Info, expanded: false },

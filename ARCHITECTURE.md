@@ -19,7 +19,7 @@
   one thread per connection, `Connection: close`, CSP `default-src 'none'` (self-only assets).
   `/api/state` also carries an `engine` session summary (document video props, track labels,
   captions, stream/loop/gutter flags, server port); `/api/inspect` adds file timestamps.
-  The UI shell follows the Switch outline's functional partitioning: 9-menu top bar, centre
+  The UI shell follows the the original product outline's functional partitioning: 9-menu top bar, centre
   player stage + transport/Jump-to/timeline strip, right Inspector (`Container`, `Video`,
   `Audio`, `Subtitles`, `Time`, `Flags` + `Inspect | Edit`), and a bottom dock (`Analysis`,
   `Scopes`, `Meters`, `Time`, `Export`, plus the Tools/Diagnostics `HDR Calculator` and

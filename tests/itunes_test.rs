@@ -293,7 +293,7 @@ fn catalog_contains_nine_profiles_and_all_69_documented_rules() {
         hd_fps_2.message,
         "The video frame rate must be either 23.976 fps (progressive), 24 fps (progressive), 25 fps (progressive), or 29.97 fps (interlaced or progressive)."
     );
-    // RULES is ordered by Switch.exe offset.
+    // RULES is ordered by the original executable offset.
     let offsets: Vec<u32> = RULES.iter().map(|r| r.offset).collect();
     let mut sorted = offsets.clone();
     sorted.sort_unstable();

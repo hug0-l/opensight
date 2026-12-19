@@ -400,13 +400,13 @@ pub struct ConflictSpec {
     /// True when `inspector.xml` surfaces this conflict inline (14 of 20); the six
     /// others exist only in the executable.
     pub inline: bool,
-    /// Description template (or documented fragment) from `Switch.exe`.
+    /// Description template (or documented fragment) from `the original executable`.
     pub template: &'static str,
     /// `literal` = full sentence documented; `fragment` = shared template family whose
     /// exact full wording was not extracted; `inferred` = mapping inferred from a
     /// shared template family.
     pub template_status: &'static str,
-    /// `Switch.exe` string offset listed in the evidence (0 = not listed).
+    /// `the original executable` string offset listed in the evidence (0 = not listed).
     pub evidence_offset: u32,
     /// Compared property label (derived).
     pub property: &'static str,
@@ -425,11 +425,11 @@ impl ConflictSpec {
     }
 }
 
-/// The shared duration/ratio template fragment at `Switch.exe` 7473312.
+/// The shared duration/ratio template fragment at `the original executable` 7473312.
 const TEMPLATE_RATIO_FAMILY: &str = "…the %s is %d:%d, but the essence says it is %ld:%ld.";
-/// The shared `%s is %s` template fragment at `Switch.exe` 7479312.
+/// The shared `%s is %s` template fragment at `the original executable` 7479312.
 const TEMPLATE_SHARED_IS: &str = "%s is %s";
-/// The documented frame-rate template at `Switch.exe` 7473808.
+/// The documented frame-rate template at `the original executable` 7473808.
 const TEMPLATE_FRAME_RATE: &str =
     "Conflict detected. The container says the frame rate is %d:%d, but the essence says it is %d:%d.";
 

@@ -1,6 +1,6 @@
 //! ITU-R BS.1770-4 programme loudness (K-weighting + gating) for PCM audio.
 //!
-//! Clean-room note on constants: the Switch payload only exposes loudness *names*
+//! Clean-room note on constants: the the original product payload only exposes loudness *names*
 //! (`GatedLoudness70`, `RelativeGateOffset`, `MaxLoudness400Ms`, `MaxLoudness3Sec`,
 //! `ShortTerm3sUngatedLoudness`, `EbuR128Analyzer`, ...) and the *format* strings
 //! `%.2f LUFS` / `%.2f LU`. No numeric threshold literal exists in the payload

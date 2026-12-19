@@ -1,6 +1,6 @@
 //! OpenSight Engine: plain-text WebSocket command dispatcher.
 //! Protocol: requests are plain text (case-insensitive; lowercased before matching),
-//! replies are JSON strings (Switch Engine-class, native-verified in
+//! replies are JSON strings (the original product Engine-class, native-verified in
 //! cleanroom-spec/evidence/switch-engine-native-findings.md).
 use serde_json::{json, Value};
 

@@ -1,7 +1,7 @@
-//! HDR transfer functions and the observed Switch 6.0 SDR tone-mapping pipeline.
+//! HDR transfer functions and the observed the original media engine SDR tone-mapping pipeline.
 //!
 //! Pure Rust, no dependencies. Constants and formulas mirror the HLSL shader strings
-//! observed in `Switch.exe` (see `cleanroom-spec/evidence/switch-export-analysis-gaps.md`
+//! observed in `the original executable` (see `cleanroom-spec/evidence/switch-export-analysis-gaps.md`
 //! §5.1, SW-07), not ITU-R BT.2390/BT.2408:
 //!
 //! * PQ source: `PQ_EOTF` (nits) → **Reinhard** `c / (MaxDisplayLuminance + c)` →

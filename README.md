@@ -1,11 +1,11 @@
 # OpenSight
 
-Rust clean-room reimplementation of a Telestream Switch-class media player, inspector and
+Rust clean-room reimplementation of a reference-class media player, inspector and
 converter (Windows x64 first, portable core).
 
-- Specification: `../cleanroom-spec/20-switch-6.0-spec.md`, `21-switch-options-workflows-deepdive.md`
-- Mechanism / native-verified Engine protocol: `../cleanroom-spec/evidence/switch-engine-native-findings.md`
-- Clean-room rules: `../cleanroom-spec/01-methodology.md`; decisions: `../cleanroom-spec/96-unknowns-register.md`
+- Specification: `local design notes`, `local design notes`
+- Mechanism / native-verified Engine protocol: `local design notes`
+- Clean-room rules: `local design notes`; decisions: `local design notes`
 
 ## Status
 - [x] `opensight-engine` crate: Engine plain-text command dispatcher (spec 20 §9.1), WebSocket server (text + binary frames), URI dispatch and URL→XML task conversion/dispatch (SW-03; open/close/server tasks only — no product licensing), analysis providers (SW-04: container sanity, container-vs-essence conflict detectors, missing subtitle/missing audio), ITU-R BS.1770-4 loudness (`loudness` module, CLI + HTTP), clean-room iTunes Store Package validator (SW-06: 9 profiles, 69 documented rules, CLI + HTTP), HDR tone-map module, WAV trim + tests
@@ -17,14 +17,14 @@ converter (Windows x64 first, portable core).
 ## URI tasks and binary WebSocket frames
 
 - **URL → XML task (SW-03)** — `opensight_engine::uri::to_xml_task(uri)` converts
-  `switch://open?...`, `switch://close?...` and `switch://server?...` into the native task schema
+  `legacy-scheme://open?...`, `legacy-scheme://close?...` and `legacy-scheme://server?...` into the native task schema
   `<open file="..." jumptotime="..." jumptotimecode="..." timecodesource="..." jumptoframe="..."/>`,
   `<close file="..."/>` and `<server port="..." file="..."/>`.
   Scheme and verb are case-insensitive (a `/` suffix on the verb is dropped), query keys are
   lowercased, values are percent-decoded, known attributes are emitted in canonical order with
   XML-escaped values, and unknown schemes/verbs or invalid/missing required attributes return
-  `None`. Product licensing is not part of this Apache-2.0 build: `switch://license...` and
-  `switch-license://...` URIs are treated as unknown and return `Unknown` / `None` / `Err`, and
+  `None`. Product licensing is not part of this Apache-2.0 build: `legacy-scheme://license...` and
+  `legacy-license-scheme://...` URIs are treated as unknown and return `Unknown` / `None` / `Err`, and
   the Engine has no licensing state, `LicenseInfo` type or `license ...` commands
   (`license level` / `license set ...` are unknown commands with no reply, exactly like any
   other unrecognised command). The Engine's inspect replies still carry the documented
@@ -64,10 +64,10 @@ converter (Windows x64 first, portable core).
 - **HTTP** `POST /api/loudness {"path": "..."}` returns the same report plus `path`
   (`400` bad body/path, `404` unreadable file, `422` unsupported WAV).
 
-Data-source note: the Switch payload only exposes loudness *names* (`GatedLoudness70`,
+Data-source note: the the original product payload only exposes loudness *names* (`GatedLoudness70`,
 `RelativeGateOffset`, `MaxLoudness400Ms`, `MaxLoudness3Sec`, `ShortTerm3sUngatedLoudness`,
 `EbuR128Analyzer`, `%.2f LUFS`, …) and contains no threshold literal
-(`evidence/switch-runtime-constants.md` §3, gap G5). All numeric constants above therefore come
+(`local evidence notes` §3, gap G5). All numeric constants above therefore come
 from the public ITU-R BS.1770-4 recommendation, not from the payload. Calibration check: a
 stereo 1 kHz sine with peak amplitude 0.1 (-20 dBFS sine) reads ~ -20.0 LUFS; a mono copy reads
 ~ -23.0 LUFS.
@@ -75,7 +75,7 @@ stereo 1 kHz sine with peak amplitude 0.1 (-20 dBFS sine) reads ~ -20.0 LUFS; a 
 ## iTunes Store Package validator (SW-06)
 
 `opensight_engine::itunes` is a clean-room validator for the documented iTunes Store Package
-metadata and validation profiles (`evidence/switch-export-analysis-gaps.md` §2):
+metadata and validation profiles (`local evidence notes` §2):
 
 - **Profiles** — the nine documented profiles, tags 0..8: Music Video (NTSC/PAL/HD),
   Television (NTSC/PAL/HD), Film (NTSC/PAL/HD).
@@ -86,7 +86,7 @@ metadata and validation profiles (`evidence/switch-export-analysis-gaps.md` §2)
   (`Andorra (AD)` … `Zimbabwe (ZW)`); the evidence gives the count and first/last entries but not
   the full payload list, so the list is rebuilt from the public ISO set.
 - **Rules** — `RULES` embeds all 69 documented validation strings (2 summary + 67 messages) with
-  their `Switch.exe` offsets, evidence group and verbatim evidence text; four `…:`-abbreviated
+  their `the original executable` offsets, evidence group and verbatim evidence text; four `…:`-abbreviated
   payload strings are expanded in `message` and flagged `expanded: true`. `validate_package`
   implements every rule as a concrete check: video/audio presence, 48 kHz minimum, max 8
   tracks / 8 channels, track-count options `{1,2,3,7,8}`, one/two/three/seven/eight-track
@@ -120,7 +120,7 @@ metadata and validation profiles (`evidence/switch-export-analysis-gaps.md` §2)
 
 `opensight_engine::analysis` adds the 20 documented container-vs-essence conflict identifiers
 (`CONFLICTS`, evidence §4.3) with their inspector-inline flag (14 inline, 6 executable-only),
-documented template/fragment and `Switch.exe` offset. `ConflictProvider` (registered in
+documented template/fragment and `the original executable` offset. `ConflictProvider` (registered in
 `AnalysisEngine::v1()` as `"conflicts"`, between `container-sanity` and `missing-subtitle`)
 emits findings whose `id` is the documented conflict ID where the native probes expose two
 independent values:
@@ -154,7 +154,7 @@ Serves the GUI on `http://127.0.0.1:8765` (loopback only; optional `file` is ope
 inspected at startup). `ui/index.html`, `ui/app.js` and `ui/style.css` are embedded with
 `include_str!`; the page loads no external fonts, scripts or CDNs and makes no external requests.
 
-### Layout (aligned with `switch-ui-layout-outline.md` §3–§7, own visuals and copy)
+### Layout (aligned with `local UI layout notes` §3–§7, own visuals and copy)
 
 - **Top menu bar** — 9 menus: `File · Edit · View · Playback · Audio · Subtitles · Window · Help · Tools`.
   Runnable items call `/api/command` and show the Engine reply in the bottom **status strip**
@@ -279,8 +279,8 @@ port/usage, `2` unreadable warm-up file, `3` malformed media, `6` port already b
     cargo run --bin opensight -- ffprobe <file>               # FFmpeg bridge JSON (optional install)
     cargo run --bin opensight -- frame <in> <out.png> [secs]  # extract one frame
     cargo run --bin opensight -- transcode <in> <out> [ffmpeg args...] # convert/remux via FFmpeg bridge
-    cargo run --bin opensight -- uri "switch://open?file=clip.mp4"      # action JSON + task xml
-    cargo run --bin opensight -- task "switch://server?port=8765&file=clip.mp4" # XML task + Engine replies
+    cargo run --bin opensight -- uri "legacy-scheme://open?file=clip.mp4"      # action JSON + task xml
+    cargo run --bin opensight -- task "legacy-scheme://server?port=8765&file=clip.mp4" # XML task + Engine replies
     cargo run --bin opensight -- loudness <file.wav>            # BS.1770-4 loudness JSON
     cargo run --bin opensight -- itunes-validate package.json   # iTunes package validation JSON
 
