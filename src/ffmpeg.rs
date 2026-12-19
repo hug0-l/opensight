@@ -316,6 +316,11 @@ pub fn transcode_tone_map_cpu(
     use std::io::{Read, Write};
     use std::process::Stdio;
     use crate::tone_map_cpu::{tone_map_row_to_bgra8, ToneMapCaches};
+    let threads = crate::hwaccel::default_threads();
+    let filter_threads = crate::hwaccel::default_filter_threads();
+    let _slot = crate::hwaccel::acquire_job("libx264", threads, None)?;
+    let threads_s = threads.to_string();
+    let filter_threads_s = filter_threads.to_string();
 
     let probe = probe_json(input)?;
     let stream = probe["streams"]
@@ -338,7 +343,8 @@ pub fn transcode_tone_map_cpu(
 
     // 1. Decoder: video only -> rgba64le rawvideo on stdout.
     let mut decoder = Command::new(ffmpeg_bin())
-        .args(["-nostdin", "-v", "error", "-i", input, "-map", "0:v:0"])
+        .args(["-nostdin", "-v", "error", "-threads", &threads_s, "-filter_threads", &filter_threads_s])
+        .args(["-i", input, "-map", "0:v:0"])
         .args(["-vf", "scale=out_color_matrix=bt2020:out_range=full,format=rgba64le"])
         .args(["-f", "rawvideo", "-pix_fmt", "rgba64le", "pipe:1"])
         .stdout(Stdio::piped())
@@ -356,11 +362,12 @@ pub fn transcode_tone_map_cpu(
 
     // 2. Encoder: raw BGRA frames on stdin + original input for audio copy.
     let mut enc_cmd = Command::new(ffmpeg_bin());
-    enc_cmd.args(["-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgra"]);
+    enc_cmd.args(["-y", "-v", "error", "-threads", &threads_s, "-filter_threads", &filter_threads_s]);
+    enc_cmd.args(["-f", "rawvideo", "-pix_fmt", "bgra"]);
     enc_cmd.args(["-s", &format!("{width}x{height}"), "-framerate", &rate_str, "-i", "pipe:0"]);
     enc_cmd.args(["-i", input, "-map", "0:v:0", "-map", "1:a?"]);
     if extra_args.is_empty() {
-        enc_cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]);
+        enc_cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", "-threads", &threads_s]);
     } else {
         enc_cmd.args(extra_args);
     }

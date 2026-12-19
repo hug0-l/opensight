@@ -605,7 +605,13 @@ impl UiState {
             if let Some(tm) = v.get("tone_map").filter(|tm| !tm.is_null()) {
                 let cfg = parse_tone_map_option(tm)?;
                 let report = crate::ffmpeg::transcode_tone_map_cpu(input, output, &cfg, &args)
-                    .map_err(|e| ApiError::new(422, e))?;
+                    .map_err(|e| {
+                        if e.starts_with("capacity:") {
+                            ApiError::new(429, e)
+                        } else {
+                            ApiError::new(422, e)
+                        }
+                    })?;
                 let size = report.get("size").cloned().unwrap_or(Value::Null);
                 let transfer_name = match cfg.transfer {
                     crate::tone_map_cpu::TransferFn::Sdr => "sdr",

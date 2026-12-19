@@ -340,6 +340,11 @@ port/usage, `2` unreadable warm-up file, `3` malformed media, `6` port already b
   `OC_HWACCEL_MAX_JOBS`, `OC_HWACCEL_MAX_ENCODER_JOBS`, `OC_HWACCEL_MAX_CPU_PERCENT`,
   `OC_HWACCEL_MAX_GPU_PERCENT`, `OC_HWACCEL_MIN_FREE_MEMORY_MB`, `OC_HWACCEL_QUEUE_WAIT_MS`,
   `OC_ENCODE_THREADS`, `OC_FILTER_THREADS`. ffmpeg runs at Windows below-normal priority.
+  `filter_threads` caps both `-filter_threads` and `-filter_complex_threads`; explicit `encoder` is
+  strict (wrong codec family/unusable encoder errors instead of falling back); `device` accepts a
+  numeric NVENC GPU index or `any`. On Windows the active job/thread table is shared across all
+  product processes via a named mapping + mutex (`capacity.scope = "system-shared"`, dead-PID entries
+  cleaned); other platforms use `process-local`.
 - The CPU LUT `tone_map` transcode path remains a CPU frame pipeline; the non-tone-map transcode
   path uses the hardware policy above.
 
