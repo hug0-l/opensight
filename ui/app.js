@@ -4,11 +4,24 @@
 
   const POLL_MS = 5000;
   const RECENTS_KEY = 'opensight.recentFiles';
+  const PREF_KEY = 'opensight.preferences';
   const MAX_RECENTS = 8;
   const MAX_COMMAND_CHARS = 4000;
-  const EDIT_DISABLED_TITLE = 'edit not available in this build';
   const INSPECTOR_TABS = ['container', 'video', 'audio', 'subtitles', 'time', 'flags'];
   const DOCK_TABS = ['analysis', 'scopes', 'meters', 'time', 'export', 'hdr', 'console'];
+  const DEFAULT_PREFS = {
+    loop: false,
+    speed: 1,
+    exportPreset: 'copy',
+    exportDir: '',
+    overlays: false,
+  };
+  const PLAYBACK_SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2];
+  const EXPORT_PRESETS = ['copy', 'mp4-h264-aac', 'webm-vp9-opus'];
+  const VIDEO_EXTS = ['mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'ts', 'm2ts', 'mts', 'ogv', 'mpg', 'mpeg', 'wmv', 'flv'];
+  const AUDIO_EXTS = ['mp3', 'wav', 'flac', 'ogg', 'oga', 'm4a', 'aac', 'opus', 'wma'];
+  const IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'avif'];
+  const DEFAULT_FPS = 25;
   // Same-document SVG namespace, assembled without a literal URL in the asset.
   const SVG_NS = ['http:', '', 'www.w3.org', '2000', 'svg'].join('/');
 
@@ -32,8 +45,7 @@
 
   /* Top-level menu spine (9 menus). Item kinds:
    *   { label, command, chord? }     -> POST /api/command; reply shown in the status strip
-   *   { label, action, chord? }      -> client-side UI action
-   *   { label, planned: true }       -> rendered disabled with a "planned" tag
+   *   { label, action, chord? }      -> client-side UI action (all actions below are implemented)
    *   { group: 'Heading' }           -> non-interactive group heading
    *   { recent: true }               -> dynamic Open Recent list (browser localStorage) */
   const MENU_SPINE = [
@@ -44,25 +56,17 @@
       { label: 'Close Window', command: 'close window', chord: 'Ctrl+W' },
       { label: 'Stop Server', command: 'stop server' },
       { group: 'Application' },
-      { label: 'Preferences…', planned: true, chord: 'Ctrl+,' },
-      { label: 'Exit', planned: true, chord: 'Ctrl+Q' },
+      { label: 'Preferences…', action: 'preferences', chord: 'Ctrl+,' },
     ] },
     { id: 'edit', label: 'Edit', items: [
-      { group: 'History' },
-      { label: 'Undo', planned: true, chord: 'Ctrl+Z' },
-      { label: 'Redo', planned: true, chord: 'Ctrl+Y' },
-      { group: 'Clipboard' },
-      { label: 'Cut', planned: true, chord: 'Ctrl+X' },
-      { label: 'Copy', planned: true, chord: 'Ctrl+C' },
-      { label: 'Paste', planned: true, chord: 'Ctrl+V' },
-      { label: 'Select All', planned: true, chord: 'Ctrl+A' },
       { group: 'Time & markers' },
-      { label: 'Copy Current Timecode', planned: true, chord: 'Ctrl+Shift+T' },
-      { label: 'Copy Link to Current Frame', planned: true, chord: 'Ctrl+Alt+C' },
-      { label: 'Set Mark In', planned: true, chord: 'Alt+I' },
-      { label: 'Set Mark Out', planned: true, chord: 'Alt+O' },
-      { label: 'Add Flag', planned: true, chord: 'Alt+;' },
-      { label: 'Set Flag Out', planned: true, chord: 'Alt+\'' },
+      { label: 'Copy Current Timecode', action: 'copy-timecode', chord: 'Ctrl+Shift+T' },
+      { label: 'Copy Frame URL', action: 'copy-frame-url', chord: 'Ctrl+Alt+C' },
+      { label: 'Set Mark In', action: 'mark-in', chord: 'Alt+I' },
+      { label: 'Set Mark Out', action: 'mark-out', chord: 'Alt+O' },
+      { label: 'Clear Marks', action: 'clear-marks' },
+      { group: 'Report' },
+      { label: 'Copy Inspector Report', action: 'copy-inspector' },
     ] },
     { id: 'view', label: 'View', items: [
       { group: 'Inspect' },
@@ -78,15 +82,13 @@
       { label: 'Timeline', action: 'focus-timeline', chord: 'Ctrl+T' },
       { label: 'Gutters On', command: 'gutters on', chord: 'Ctrl+G' },
       { label: 'Gutters Off', command: 'gutters off' },
-      { label: 'Playback Statistics', planned: true, chord: 'Ctrl+Shift+\\' },
-      { label: 'Frame Metadata', planned: true, chord: 'Ctrl+\\' },
     ] },
     { id: 'playback', label: 'Playback', items: [
       { group: 'Control' },
       { label: 'Play', command: 'play', chord: 'Space' },
       { label: 'Pause', command: 'pause' },
       { label: 'Reverse', command: 'reverse', chord: 'Alt+J' },
-      { label: 'Stop', planned: true, chord: 'Alt+K' },
+      { label: 'Stop', action: 'stop-playback', chord: 'Alt+K' },
       { group: 'Speed' },
       { label: 'Slow Forward', command: 'slow forward', chord: 'Ctrl+L' },
       { label: 'Slow Backward', command: 'slow backward', chord: 'Ctrl+J' },
@@ -122,9 +124,9 @@
       { group: 'Audio Meters' },
       { label: 'Show Audio Meters', action: 'dock:meters', chord: 'Ctrl+U' },
       { group: 'Volume & mute' },
-      { label: 'Mute', planned: true, chord: 'Alt+Down' },
-      { label: 'Increase Volume', planned: true, chord: 'Ctrl+Up' },
-      { label: 'Decrease Volume', planned: true, chord: 'Ctrl+Down' },
+      { label: 'Mute', action: 'mute-toggle', chord: 'Alt+Down' },
+      { label: 'Increase Volume', action: 'volume-up', chord: 'Ctrl+Up' },
+      { label: 'Decrease Volume', action: 'volume-down', chord: 'Ctrl+Down' },
     ] },
     { id: 'subtitles', label: 'Subtitles', items: [
       { group: 'Closed Captions' },
@@ -152,10 +154,7 @@
     { id: 'help', label: 'Help', items: [
       { label: 'Version', command: 'version' },
       { label: 'About OpenSight', action: 'about' },
-      { group: 'Planned' },
-      { label: 'Keyboard Chords', planned: true },
-      { label: 'Documentation…', planned: true },
-      { label: 'Report a Problem…', planned: true },
+      { label: 'Keyboard Chords', action: 'shortcuts' },
     ] },
     { id: 'tools', label: 'Tools', items: [
       { group: 'Diagnostics' },
@@ -177,9 +176,9 @@
   ];
 
   const JUMP_HINTS = {
-    time: ['00:00:01.000', 'Jumps via jump to <time>.'],
-    frames: ['90', 'Jumps via jump to <frame>.'],
-    timecode: ['00:00:00:00', 'Jumps via jump to <timecode>.'],
+    time: ['00:00:01.000', 'Seeks the player and sends jump to <seconds> to the Engine.'],
+    frames: ['90', 'Frame target is converted with the fps estimate and sent as jump to <frames>.'],
+    timecode: ['00:00:00:00', 'HH:MM:SS:FF target is converted with the fps estimate and sent as jump to <timecode>.'],
   };
 
   const DOCK_LABELS = {
@@ -214,6 +213,20 @@
     hdrSeq: 0,
     hdrTimer: 0,
     recents: [],
+    prefs: Object.assign({}, DEFAULT_PREFS),
+    media: null,
+    mediaKey: '',
+    mediaMeta: { width: 0, height: 0, duration: 0, ready: false },
+    audio: null,
+    scratchCanvas: null,
+    rafId: 0,
+    scrubbing: false,
+    marks: { in: null, out: null },
+    exportJobs: [],
+    exportSeq: 0,
+    exportOutputTouched: false,
+    timelineMode: 'gop',
+    timelineZoom: 1,
   };
 
   let openMenuId = null;
@@ -520,6 +533,203 @@
     return `${kbps >= 100 ? kbps.toFixed(0) : kbps.toFixed(1)} kbps`;
   }
 
+  function extOf(path) {
+    const base = baseName(String(path || ''));
+    const idx = base.lastIndexOf('.');
+    return idx > 0 ? base.slice(idx + 1).toLowerCase() : '';
+  }
+
+  function joinPath(dir, name) {
+    const d = String(dir || '').trim();
+    if (!d) return name;
+    const last = d.slice(-1);
+    if (last === '/' || last === '\\') return `${d}${name}`;
+    return `${d}${d.includes('\\') && !d.includes('/') ? '\\' : '/'}${name}`;
+  }
+
+  function docFps(doc) {
+    if (!doc) return null;
+    const direct = doc['frame rate'];
+    if (isFiniteNumber(direct) && direct > 0) return direct;
+    const us = doc['microseconds per frame'];
+    if (isFiniteNumber(us) && us > 0) return 1e6 / us;
+    return null;
+  }
+
+  function fpsRate() {
+    return docFps(view.doc) || DEFAULT_FPS;
+  }
+
+  function fpsLabel(doc) {
+    const target = doc === undefined ? view.doc : doc;
+    const exact = docFps(target);
+    if (exact) {
+      const text = exact >= 10 ? String(Math.round(exact * 1000) / 1000) : exact.toFixed(2);
+      return `${text} fps`;
+    }
+    if (target && (trackCount('video') || 0) > 0) return `${DEFAULT_FPS} fps (assumed for stepping)`;
+    return '—';
+  }
+
+  function formatTimecode(seconds, fps) {
+    if (!isFiniteNumber(seconds) || seconds < 0) return '00:00:00:00';
+    const rate = isFiniteNumber(fps) && fps > 0 ? fps : DEFAULT_FPS;
+    const fpsInt = Math.max(1, Math.round(rate));
+    const totalFrames = Math.max(0, Math.round(seconds * rate));
+    const ff = totalFrames % fpsInt;
+    const totalSeconds = Math.floor(totalFrames / fpsInt);
+    const h = Math.floor(totalSeconds / 3600);
+    const m = Math.floor((totalSeconds % 3600) / 60);
+    const s = totalSeconds % 60;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}:${String(ff).padStart(2, '0')}`;
+  }
+
+  // Parse "ss", "mm:ss(.ms)" or "hh:mm:ss(.ms)" into seconds; null when invalid.
+  function parseTimeSeconds(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return null;
+    const parts = raw.split(':');
+    if (parts.length > 3) return null;
+    let total = 0;
+    for (const part of parts) {
+      const n = Number(part);
+      if (part.trim() === '' || !Number.isFinite(n) || n < 0) return null;
+      total = total * 60 + n;
+    }
+    return total;
+  }
+
+  // Parse HH:MM:SS:FF (or MM:SS:FF) into seconds using the fps estimate.
+  function parseTimecodeSeconds(text) {
+    const raw = String(text || '').trim();
+    if (!raw) return null;
+    const parts = raw.split(':');
+    if (parts.length < 3 || parts.length > 4) return null;
+    const nums = parts.map((p) => Number(p));
+    if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    const fpsInt = Math.max(1, Math.round(fpsRate()));
+    const frames = nums.pop();
+    let seconds = 0;
+    for (const n of nums) seconds = seconds * 60 + n;
+    return seconds + frames / fpsInt;
+  }
+
+  function derivedAvgBitrate(doc) {
+    if (!doc) return null;
+    const size = doc.size;
+    const durMs = estDurationMs();
+    if (!isFiniteNumber(size) || size <= 0 || !isFiniteNumber(durMs) || durMs <= 0) return null;
+    return (size * 8) / (durMs / 1000);
+  }
+
+  function formatBitrate(bps) {
+    if (!isFiniteNumber(bps) || bps <= 0) return null;
+    if (bps >= 1e6) return `${(bps / 1e6).toFixed(2)} Mbps`;
+    if (bps >= 1e3) return `${(bps / 1e3).toFixed(0)} kbps`;
+    return `${Math.round(bps)} bps`;
+  }
+
+  /* ------------------------------------------------------------- preferences */
+
+  function normalizePrefs(raw) {
+    const p = Object.assign({}, DEFAULT_PREFS);
+    if (!raw || typeof raw !== 'object') return p;
+    if (typeof raw.loop === 'boolean') p.loop = raw.loop;
+    if (typeof raw.overlays === 'boolean') p.overlays = raw.overlays;
+    const speed = Number(raw.speed);
+    if (PLAYBACK_SPEEDS.includes(speed)) p.speed = speed;
+    if (EXPORT_PRESETS.includes(raw.exportPreset)) p.exportPreset = raw.exportPreset;
+    if (typeof raw.exportDir === 'string') p.exportDir = raw.exportDir.trim();
+    return p;
+  }
+
+  function loadPreferences() {
+    let stored = null;
+    try {
+      const raw = window.localStorage.getItem(PREF_KEY);
+      if (raw) stored = JSON.parse(raw);
+    } catch (_) {
+      stored = null;
+    }
+    view.prefs = normalizePrefs(stored);
+    view.overlays = !!view.prefs.overlays;
+  }
+
+  function savePreferences() {
+    try {
+      window.localStorage.setItem(PREF_KEY, JSON.stringify(view.prefs));
+    } catch (_) {
+      /* storage can be unavailable (private mode): preferences stay in memory */
+    }
+  }
+
+  function applyPlaybackPrefs() {
+    const media = mediaEl();
+    if (!media) return;
+    media.loop = !!view.prefs.loop;
+    try {
+      media.playbackRate = view.prefs.speed;
+    } catch (_) {
+      /* unsupported playback rate for this element */
+    }
+  }
+
+  function openPreferences() {
+    const dialog = $('pref-dialog');
+    if (!dialog) return;
+    $('pref-loop').checked = !!view.prefs.loop;
+    $('pref-speed').value = String(view.prefs.speed);
+    $('pref-overlays').checked = !!view.prefs.overlays;
+    $('pref-export-preset').value = view.prefs.exportPreset;
+    $('pref-export-dir').value = view.prefs.exportDir || '';
+    if (typeof dialog.showModal === 'function') {
+      if (!dialog.open) dialog.showModal();
+    } else {
+      dialog.setAttribute('open', '');
+    }
+  }
+
+  function closePreferences() {
+    const dialog = $('pref-dialog');
+    if (!dialog) return;
+    if (typeof dialog.close === 'function') {
+      if (dialog.open) dialog.close();
+    } else {
+      dialog.removeAttribute('open');
+    }
+  }
+
+  function savePreferencesFromDialog() {
+    const speed = Number($('pref-speed').value);
+    const preset = $('pref-export-preset').value;
+    view.prefs = normalizePrefs({
+      loop: $('pref-loop').checked,
+      speed: PLAYBACK_SPEEDS.includes(speed) ? speed : DEFAULT_PREFS.speed,
+      overlays: $('pref-overlays').checked,
+      exportPreset: EXPORT_PRESETS.includes(preset) ? preset : DEFAULT_PREFS.exportPreset,
+      exportDir: $('pref-export-dir').value.trim(),
+    });
+    savePreferences();
+    view.overlays = !!view.prefs.overlays;
+    view.exportOutputTouched = false;
+    closePreferences();
+    applyPlaybackPrefs();
+    renderOverlays();
+    syncExportForm(true);
+    updateTransportState();
+    setStatus(`Preferences saved — loop ${view.prefs.loop ? 'on' : 'off'}, speed ${view.prefs.speed}×, preset ${view.prefs.exportPreset}`, 'ok');
+  }
+
+  function bindPreferences() {
+    const dialog = $('pref-dialog');
+    if (!dialog) return;
+    $('pref-cancel').addEventListener('click', closePreferences);
+    $('pref-form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      savePreferencesFromDialog();
+    });
+  }
+
   /* --------------------------------------------------------------- inspector */
 
   function conflictBadge(id) {
@@ -535,19 +745,13 @@
   }
 
   function valueNode(value, opts) {
+    // Read-only value pill. Unsupported fields stay plain pills in Edit mode too
+    // (real session edits live under Video ▸ Engine Session Edit).
     const options = opts || {};
     const text = value === null || value === undefined || value === '' ? '—' : String(value);
-    if (view.inspectorMode === 'edit' && options.editable === true) {
-      const input = el('input', 'pill-input');
-      input.type = 'text';
-      input.value = text === '—' ? '' : text;
-      input.placeholder = '—';
-      input.disabled = true;
-      input.title = EDIT_DISABLED_TITLE;
-      input.setAttribute('aria-label', `${options.label || 'Value'} (${EDIT_DISABLED_TITLE})`);
-      return input;
-    }
-    return el('span', 'pill', text);
+    const pill = el('span', 'pill', text);
+    if (options.editable === true) pill.title = options.label ? `${options.label} — read-only (not writable by the native probes)` : 'read-only';
+    return pill;
   }
 
   function inspRow(label, value, opts) {
@@ -562,14 +766,6 @@
     return row;
   }
 
-  function addRemoveActions(addTitle, removeTitle) {
-    return [
-      { icon: 'plus', title: addTitle || 'Add — not available in this build' },
-      { icon: 'minus', title: removeTitle || 'Remove — not available in this build' },
-      { icon: 'sliders', title: 'Options — not available in this build' },
-    ];
-  }
-
   function inspSection(title, opts) {
     const options = opts || {};
     const root = el('section', 'insp-section');
@@ -580,21 +776,17 @@
     head.append(caret, el('h4', 'section-title', title));
     const actions = el('div', 'section-actions');
     for (const act of options.actions || []) {
+      if (!act.command) continue; // only real Engine-backed actions are rendered
       const button = el('button', 'icon-btn');
       button.type = 'button';
-      button.title = act.title || 'not available in this build';
-      button.setAttribute('aria-label', act.title || act.icon);
-      button.append(svgIcon(act.icon));
-      if (act.command) {
-        button.disabled = false;
-        button.dataset.command = act.command;
-        button.dataset.enginelabel = act.label || act.title || act.command;
-      } else {
-        button.disabled = true;
-      }
+      button.title = act.title || act.label || act.command;
+      button.setAttribute('aria-label', act.title || act.label || act.command);
+      button.append(svgIcon(act.icon || 'sliders'));
+      button.dataset.command = act.command;
+      button.dataset.enginelabel = act.label || act.title || act.command;
       actions.append(button);
     }
-    head.append(actions);
+    if (actions.childElementCount) head.append(actions);
     const body = el('div', 'insp-section-body');
     root.append(head, body);
     return { root, body, actions };
@@ -709,9 +901,7 @@
     const created = isFiniteNumber(doc['file created unix']) ? formatUnix(doc['file created unix']) : null;
     const modified = isFiniteNumber(doc['file modified unix']) ? formatUnix(doc['file modified unix']) : null;
 
-    const file = inspSection('File', { actions: [
-      { icon: 'sliders', title: 'Show in folder / Copy URL — not available in this build' },
-    ] });
+    const file = inspSection('File', { actions: [] });
     file.body.append(
       inspRow('Name', doc['file name'] || baseName(doc.path) || null),
       inspRow('Directory', dir || null),
@@ -734,24 +924,15 @@
         else display = String(value);
         return [prettyKey(key), display];
       });
-    const meta = inspSection('Metadata', { actions: addRemoveActions(
-      'Add container metadata — not available in this build',
-      'Remove container metadata — not available in this build',
-    ) });
+    const meta = inspSection('Metadata', { actions: [] });
     meta.body.append(buildTable('FileTabMetadataTable', ['Key', 'Value'], metaRows, { empty: 'No container metadata reported.' }));
     body.append(meta.root);
 
-    const secAudio = inspSection('Secondary Audio', { actions: addRemoveActions(
-      'Add secondary audio — not available in this build',
-      'Remove secondary audio — not available in this build',
-    ) });
+    const secAudio = inspSection('Secondary Audio', { actions: [] });
     secAudio.body.append(buildTable('FileTabAudioTable', ['File', 'Container', 'Duration', 'Size'], [], { empty: 'No Secondary Audio' }));
     body.append(secAudio.root);
 
-    const secSubs = inspSection('Secondary Subtitles', { actions: addRemoveActions(
-      'Add secondary subtitle — not available in this build',
-      'Remove secondary subtitle — not available in this build',
-    ) });
+    const secSubs = inspSection('Secondary Subtitles', { actions: [] });
     secSubs.body.append(buildTable('FileTabSubtitleTable', ['File', 'Container', 'Duration', 'Size'], [], { empty: 'No Secondary Subtitles' }));
     body.append(secSubs.root);
   }
@@ -765,20 +946,31 @@
     const codecs = codecList('video codecs');
     const codecText = codecs.length ? codecs.join(', ') : null;
     const est = estDurationMs();
-    const w = isFiniteNumber(doc.width) ? doc.width : null;
-    const h = isFiniteNumber(doc.height) ? doc.height : null;
-    const encodedSize = w && h ? `${w} × ${h}` : null;
-    const aspect = aspectRatioText(w, h);
-    const rate = videoRateText(doc);
+    const meta = view.mediaMeta || {};
+    const ev = engineVideo();
+    const docW = isFiniteNumber(doc.width) ? doc.width : null;
+    const docH = isFiniteNumber(doc.height) ? doc.height : null;
+    const metaW = isFiniteNumber(meta.width) && meta.width > 0 ? meta.width : null;
+    const metaH = isFiniteNumber(meta.height) && meta.height > 0 ? meta.height : null;
+    const srcW = metaW || docW || (ev && isFiniteNumber(ev.encoded_width) && ev.encoded_width) || null;
+    const srcH = metaH || docH || (ev && isFiniteNumber(ev.encoded_height) && ev.encoded_height) || null;
+    const dispW = (ev && isFiniteNumber(ev.display_width) && ev.display_width) || srcW || null;
+    const dispH = (ev && isFiniteNumber(ev.display_height) && ev.display_height) || srcH || null;
+    const crop = ev ? [ev.crop_left, ev.crop_top, ev.crop_right, ev.crop_bottom] : null;
+    const cropText = crop && crop.every(isFiniteNumber) ? `${crop[0]}, ${crop[1]}, ${crop[2]}, ${crop[3]}` : null;
+    const encodedSize = srcW && srcH ? `${srcW} × ${srcH}` : null;
+    const displaySize = dispW && dispH ? `${dispW} × ${dispH}` : null;
+    const aspect = aspectRatioText(dispW, dispH);
+    const exactFps = docFps(doc);
+    const rateText = fpsLabel(doc);
     const durationText = isFiniteNumber(est) ? formatDuration(est) : null;
+    const avgBitrate = derivedAvgBitrate(doc);
+    const bitrateText = avgBitrate ? `${formatBitrate(avgBitrate)} (avg)` : null;
 
-    const video = inspSection('Video', { actions: addRemoveActions(
-      'Add video — not available in this build',
-      'Remove video — not available in this build',
-    ) });
+    const video = inspSection('Video', { actions: [] });
     video.body.append(
       inspRow('Format', codecText, { editable: true }),
-      inspRow('Bit Rate', null, { editable: true, badge: 'bit-rate' }),
+      inspRow('Bit Rate', bitrateText, { editable: true, badge: 'bit-rate' }),
       inspRow('Bit Depth', null, { editable: true, badge: 'bit-depth' }),
       inspRow('Chroma Subsampling', null, { editable: true, badge: 'chroma-subsampling' }),
       inspRow('Color Space', null, { editable: true, badge: 'color-space' }),
@@ -798,21 +990,28 @@
       inspRow('Alpha Channel', null, { editable: true, badge: 'alpha-channel' }),
       inspRow('Language', null, { editable: true, badge: 'language' }),
       inspRow('Duration', durationText, { editable: true, badge: 'duration' }),
-      inspRow('Rate', rate, { editable: true, badge: 'frame-rate-field-order' }),
+      inspRow('Rate', exactFps ? rateText : null, { editable: true, badge: 'frame-rate-field-order' }),
       inspRow('Encoded Size', encodedSize),
+      inspRow('Crop (L, T, R, B)', cropText),
       inspRow('Clean Aperture', null, { editable: true, badge: 'clean-aperture' }),
       inspRow('Aspect Ratio', aspect, { editable: true, badge: 'pixel-aspect-ratio' }),
-      inspRow('Display Size', null, { editable: true }),
+      inspRow('Display Size', displaySize, { editable: true }),
     );
     body.append(video.root);
 
     const propRows = [];
     if (isFiniteNumber(doc['video track count'])) propRows.push(['Video track count', String(doc['video track count'])]);
     if (codecText) propRows.push(['Video codecs', codecText]);
-    const props = inspSection('Video Properties', { actions: [
-      { icon: 'sliders', title: 'Video metadata options — not available in this build' },
-    ] });
+    if (encodedSize) propRows.push(['Source / encoded size', encodedSize]);
+    if (displaySize) propRows.push(['Display size', displaySize]);
+    if (cropText) propRows.push(['Crop (L, T, R, B)', cropText]);
+    propRows.push(['Frame rate', exactFps ? rateText : `${DEFAULT_FPS} fps assumed for stepping (not reported by probe)`]);
+    if (bitrateText) propRows.push(['Average bit rate', bitrateText]);
+    if (durationText) propRows.push(['Duration', durationText]);
+    if (ev) propRows.push(['Engine session', `${ev.display_width}×${ev.display_height} display · ${ev.encoded_width}×${ev.encoded_height} encoded`]);
+    const props = inspSection('Video Properties', { actions: [] });
     props.body.append(buildTable('VideoMetadataTable', ['Key', 'Value'], propRows, { empty: 'No video metadata reported.' }));
+    props.body.append(el('p', 'insp-note', 'Display size and crop come from the Engine session; source size from the Engine document, AVI header or loaded media metadata. Codec colour properties are not reported by the native probes.'));
     body.append(props.root);
 
     if (view.inspectorMode === 'edit') renderVideoSessionEdit(body);
@@ -832,7 +1031,7 @@
   function renderVideoSessionEdit(body) {
     const video = engineVideo();
     const section = inspSection('Engine Session Edit', { actions: [] });
-    section.body.append(el('p', 'insp-note', 'Implemented edits: these controls send Engine commands (video crop, video size, video revert). They update the Engine session document and are not written to the file.'));
+    section.body.append(el('p', 'insp-note', 'Live edits: these controls send Engine commands (video crop, video size, video revert). They update the Engine session document in memory and are not written to the file.'));
     if (!video) {
       section.body.append(el('p', 'insp-note', 'No Engine video document is available yet.'));
       body.append(section.root);
@@ -930,24 +1129,20 @@
       : null;
     const fileName = doc['file name'] || baseName(doc.path) || null;
     const labels = engineDocument() && Array.isArray(engineDocument().audio) ? engineDocument().audio : [];
+    const playable = mediaSupportsAudio();
+    const media = mediaEl();
+    const mutedNow = !!(media && media.muted);
 
-    const section = inspSection('Audio', { actions: addRemoveActions(
-      'Add audio track — not available in this build',
-      'Remove audio track — not available in this build',
-    ) });
-
+    const section = inspSection('Audio', { actions: [] });
     const rows = [];
     for (let i = 0; i < count; i += 1) {
       const mute = el('input');
       mute.type = 'checkbox';
-      mute.disabled = true;
-      mute.title = 'Mute track not available in this build';
+      mute.dataset.audioMute = String(i);
+      mute.disabled = !playable;
+      mute.checked = mutedNow;
+      mute.title = playable ? 'Mute / unmute the player audio stream' : 'No playable audio element for this container';
       mute.setAttribute('aria-label', `Mute audio track ${i + 1}`);
-      const solo = el('input');
-      solo.type = 'checkbox';
-      solo.disabled = true;
-      solo.title = 'Solo track not available in this build';
-      solo.setAttribute('aria-label', `Solo audio track ${i + 1}`);
       rows.push({
         className: i === view.selectedAudio ? 'is-selected' : '',
         title: 'Select audio track',
@@ -962,15 +1157,14 @@
           channelsText,
           formatText,
           null,
-          el('span', 'avail', 'Ready'),
+          el('span', 'avail', playable ? 'Ready' : 'Not decoded'),
           mute,
-          solo,
         ],
       });
     }
     section.body.append(buildTable(
       'AudioTrackTable',
-      ['Track', 'Name', 'File', 'Channels', 'Format', 'Language', 'Availability', 'Mute', 'Solo'],
+      ['Track', 'Name', 'File', 'Channels', 'Format', 'Language', 'Availability', 'Mute'],
       rows,
     ));
 
@@ -988,7 +1182,7 @@
     const bitRate = wavBitRateText(doc);
     const est = estDurationMs();
     details.append(
-      inspRow('Program', null, { editable: true }),
+      inspRow('Program', labels[view.selectedAudio] || `Audio ${view.selectedAudio + 1}`, { editable: true }),
       inspRow('Format', formatText, { editable: true }),
       inspRow('Bit Depth', bitDepth, { editable: true }),
       inspRow('Bit Rate', bitRate, { editable: true }),
@@ -996,8 +1190,17 @@
       inspRow('Language', null, { editable: true }),
       inspRow('Duration', isFiniteNumber(est) ? formatDuration(est) : null, { editable: true }),
     );
+    const otherRows = [];
+    if (isFiniteNumber(doc['audio track count'])) otherRows.push(['Audio track count', String(doc['audio track count'])]);
+    if (codecs.length) otherRows.push(['Audio codecs', codecs.join(', ')]);
+    if (channelsText) otherRows.push(['Channels', channelsText]);
+    if (sampleRate) otherRows.push(['Sample rate', sampleRate]);
+    if (bitDepth) otherRows.push(['Bits per sample', bitDepth]);
+    if (bitRate) otherRows.push(['Bit rate', bitRate]);
+    const avg = derivedAvgBitrate(doc);
+    if (avg && doc.format !== 'WAV') otherRows.push(['Overall average bit rate', formatBitrate(avg)]);
     details.append(el('h5', 'subhead', 'Other'));
-    details.append(buildTable('AudioMetadataTable', ['Key', 'Value'], [], { empty: 'No audio metadata reported.' }));
+    details.append(buildTable('AudioMetadataTable', ['Key', 'Value'], otherRows, { empty: 'No audio metadata reported.' }));
     section.body.append(details);
     body.append(section.root);
   }
@@ -1007,18 +1210,19 @@
     const captions = view.engine && view.engine.captions ? view.engine.captions : null;
     const fileName = doc['file name'] || baseName(doc.path) || null;
     const est = estDurationMs();
+    const subCodecs = codecList('subtitle codecs');
+    const labels = engineDocument() && Array.isArray(engineDocument().subtitles) ? engineDocument().subtitles : [];
+    const formatText = subCodecs.length ? subCodecs.join(', ') : null;
 
     if (count <= 0) {
       body.append(emptyState('No Subtitles', 'The inspected file reports no subtitle track.'));
     } else {
       const section = inspSection('Subtitles', { actions: [
         { icon: 'eye', title: 'Show Subtitles / Closed Captions', command: 'captions on', label: 'Subtitles ▸ Show Subtitles / Closed Captions' },
-        ...addRemoveActions('Add subtitle track — not available in this build', 'Remove subtitle track — not available in this build'),
       ] });
-      const labels = engineDocument() && Array.isArray(engineDocument().subtitles) ? engineDocument().subtitles : [];
       const rows = [];
       for (let i = 0; i < count; i += 1) {
-        rows.push([labels[i] || `Subtitle ${i + 1}`, fileName, null, null]);
+        rows.push([labels[i] || `Subtitle ${i + 1}`, fileName, subCodecs[i] || formatText, null]);
       }
       section.body.append(buildTable('MetadataTable', ['Track', 'File', 'Format', 'Language'], rows));
 
@@ -1026,15 +1230,18 @@
       details.dataset.panel = 'SubtitleDetails';
       details.append(el('h5', 'subhead', 'SubtitleDetails'));
       details.append(
-        inspRow('Format', null, { editable: true }),
+        inspRow('Format', formatText, { editable: true }),
         inspRow('Encoding', null, { editable: true }),
         inspRow('Language', null, { editable: true }),
-        inspRow('Timecode Format', null, { editable: true }),
-        inspRow('Start', null, { editable: true }),
+        inspRow('Timecode Format', '00:00:00:00', { editable: true }),
+        inspRow('Start', '00:00:00:00', { editable: true }),
         inspRow('Duration', isFiniteNumber(est) ? formatDuration(est) : null, { editable: true }),
       );
+      const otherRows = [['Subtitle track count', String(count)]];
+      if (labels.length) otherRows.push(['Track labels', labels.join(', ')]);
+      if (formatText) otherRows.push(['Subtitle codecs', formatText]);
       details.append(el('h5', 'subhead', 'Other'));
-      details.append(buildTable('SubtitleMetadataTable', ['Key', 'Value'], [], { empty: 'No subtitle metadata reported.' }));
+      details.append(buildTable('SubtitleMetadataTable', ['Key', 'Value'], otherRows, { empty: 'No subtitle metadata reported.' }));
       section.body.append(details);
       body.append(section.root);
     }
@@ -1058,53 +1265,99 @@
     body.append(caps.root);
   }
 
+  function markText(value) {
+    return isFiniteNumber(value) ? formatDuration(value * 1000) : '—';
+  }
+
   function renderTimeTab(body, doc) {
     const est = estDurationMs();
-
-    const timecode = inspSection('Timecode', { actions: addRemoveActions(
-      'Add timecode source — not available in this build',
-      'Remove timecode source — not available in this build',
-    ) });
+    const exactFps = docFps(doc);
+    const durationSec = isFiniteNumber(est) ? est / 1000 : null;
+    const liveNow = currentMediaTime();
+    const timecode = inspSection('Timecode', { actions: [] });
     const startCell = valueNode('00:00:00:00', { label: 'Starting timecode', editable: true });
-    timecode.body.append(buildTable('TimecodeTable', ['Source', 'Starting Timecode'], [['Document timeline', startCell]]));
-    timecode.body.append(el('p', 'insp-note', `Estimated duration: ${isFiniteNumber(est) ? formatDuration(est) : '—'}. Timecode sources are not reported by the probes; document start is shown.`));
+    timecode.body.append(buildTable(
+      'TimecodeTable',
+      ['Source', 'Starting Timecode', 'Current (player)'],
+      [['Document timeline', startCell, liveNow === null ? '—' : formatTimecode(liveNow, fpsRate())]],
+    ));
+    timecode.body.append(el('p', 'insp-note', `Estimated duration: ${isFiniteNumber(est) ? formatDuration(est) : '—'}. Frame rate: ${exactFps ? fpsLabel(doc) : `${DEFAULT_FPS} fps assumed for stepping`}. Start timecode is the document origin; the probes do not report a timecode track.`));
     body.append(timecode.root);
 
-    const trim = inspSection('Trim', { actions: addRemoveActions(
-      'Add trim — not available in this build',
-      'Remove trim — not available in this build',
-    ) });
-    for (const label of ['In', 'Out', 'Duration']) {
+    const trim = inspSection('Trim', { actions: [] });
+    const markRows = [
+      ['In', view.marks.in, markText(view.marks.in), 'in'],
+      ['Out', view.marks.out, markText(view.marks.out), 'out'],
+    ];
+    for (const [label, value, text, key] of markRows) {
       const row = el('div', 'insp-row');
       row.append(el('span', 'insp-label', `${label}:`));
       const cell = el('div', 'insp-value');
-      cell.append(valueNode(null, { label, editable: true }));
-      const go = el('button', 'btn btn-ghost btn-xs', 'Go');
-      go.type = 'button';
-      go.disabled = true;
-      go.title = 'trim not available in this build';
-      cell.append(go);
+      cell.append(valueNode(isFiniteNumber(value) ? text : null, { label, editable: true }));
+      const hasMedia = !!seekableMedia();
+      if (isFiniteNumber(value) && hasMedia) {
+        const go = el('button', 'btn btn-ghost btn-xs', 'Go');
+        go.type = 'button';
+        go.dataset.markSeek = key;
+        go.title = `Seek the player to Mark ${label}`;
+        cell.append(go);
+      }
       row.append(cell);
       trim.body.append(row);
     }
-    trim.body.append(el('p', 'insp-note', 'Trim marks and trimmed-segment export are not available in this build.'));
+    const trimmed = isFiniteNumber(view.marks.in) && isFiniteNumber(view.marks.out) && view.marks.out > view.marks.in
+      ? view.marks.out - view.marks.in
+      : null;
+    const durRow = el('div', 'insp-row');
+    durRow.append(el('span', 'insp-label', 'Duration:'));
+    const durCell = el('div', 'insp-value');
+    durCell.append(valueNode(isFiniteNumber(trimmed) ? formatDuration(trimmed * 1000) : null, { label: 'Trim duration' }));
+    durRow.append(durCell);
+    trim.body.append(durRow);
+    const trimButtons = el('div', 'insp-btn-row');
+    for (const [label, action, title] of [
+      ['Set In', 'mark-in', 'Set Mark In at the current player time'],
+      ['Set Out', 'mark-out', 'Set Mark Out at the current player time'],
+      ['Clear', 'clear-marks', 'Clear Mark In / Out'],
+    ]) {
+      const button = el('button', 'btn btn-ghost btn-xs', label);
+      button.type = 'button';
+      button.dataset.uiAction = action;
+      button.title = title;
+      if (action === 'clear-marks' && !isFiniteNumber(view.marks.in) && !isFiniteNumber(view.marks.out)) button.disabled = true;
+      trimButtons.append(button);
+    }
+    trim.body.append(trimButtons);
+    trim.body.append(el('p', 'insp-note', 'Marks use the current player time and can be copied into the Export form trim fields.'));
     body.append(trim.root);
 
-    const chapters = inspSection('Chapters', { actions: addRemoveActions(
-      'Add chapter — not available in this build',
-      'Remove chapter — not available in this build',
-    ) });
+    const chapters = inspSection('Chapters', { actions: [] });
     chapters.body.append(buildTable('ChaptersTable', ['Title', 'Time', 'Go'], [], { empty: 'No chapters reported.' }));
     body.append(chapters.root);
   }
 
   function renderFlagsTab(body, doc) {
-    const flags = inspSection('Flags', { actions: addRemoveActions(
-      'Add flag — not available in this build',
-      'Remove flag — not available in this build',
-    ) });
-    flags.body.append(buildTable('FlagsTable', ['Title', 'Details', 'Start', 'End', 'Go'], [], { empty: 'No flags reported.' }));
-    flags.body.append(el('p', 'insp-note', 'The Engine document does not report frame flags in this build. Playback ▸ Next Flag / Previous Flag still send Engine commands (next flag, previous flag).'));
+    const eng = view.engine || {};
+    const caps = eng.captions || {};
+    const rows = [];
+    const addFlag = (title, state, detail, cmd, cmdLabel) => {
+      const go = el('button', 'btn btn-ghost btn-xs', cmdLabel);
+      go.type = 'button';
+      go.dataset.command = cmd;
+      go.dataset.enginelabel = `Flags ▸ ${title} ▸ ${cmdLabel}`;
+      go.title = `Send "${cmd}" to the Engine`;
+      rows.push([title, state, detail, go]);
+    };
+    addFlag('Loop', eng.loop_on ? 'On' : 'Off', 'Playback wraps to start at end', eng.loop_on ? 'loop off' : 'loop on', eng.loop_on ? 'Turn Off' : 'Turn On');
+    addFlag('Loop Trim', eng.loop_trim ? 'On' : 'Off', 'Loop within trim range', eng.loop_trim ? 'loop trim off' : 'loop trim on', eng.loop_trim ? 'Turn Off' : 'Turn On');
+    addFlag('Captions', caps.enabled ? 'Enabled' : 'Disabled', `${caps.kind || 'CEA-608'} · channel ${caps.channel ?? '—'}`, caps.enabled ? 'captions off' : 'captions on', caps.enabled ? 'Disable' : 'Enable');
+    addFlag('Audio Stream', eng.streaming_audio ? 'On' : 'Off', 'Engine send audio / stop audio', eng.streaming_audio ? 'stop audio' : 'send audio', eng.streaming_audio ? 'Stop' : 'Send');
+    addFlag('Meters', eng.streaming_meters ? 'On' : 'Off', 'Engine send meters / stop meters', eng.streaming_meters ? 'stop meters' : 'send meters', eng.streaming_meters ? 'Stop' : 'Send');
+    addFlag('Gutters', eng.gutters ? 'On' : 'Off', 'View gutters around the stage', eng.gutters ? 'gutters off' : 'gutters on', eng.gutters ? 'Turn Off' : 'Turn On');
+
+    const flags = inspSection('Flags', { actions: [] });
+    flags.body.append(buildTable('FlagsTable', ['Flag', 'State', 'Details', 'Go'], rows, { empty: 'No flags reported.' }));
+    flags.body.append(el('p', 'insp-note', 'Engine session flags read from /api/state. Per-frame media flags and chapters are not reported by the native probes.'));
     body.append(flags.root);
   }
 
@@ -1179,24 +1432,990 @@
     body.append(wrap);
   }
 
+  /* --------------------------------------------- media stage + audio graph */
+
+  function mediaEl() {
+    const m = view.media;
+    return m && m.element && typeof m.element.play === 'function' ? m.element : null;
+  }
+
+  function mediaSupportsAudio() {
+    const m = view.media;
+    return !!(m && (m.kind === 'video' || m.kind === 'audio') && m.element && typeof m.element.play === 'function');
+  }
+
+  function seekableMedia() {
+    const el = mediaEl();
+    if (!el) return null;
+    return Number.isFinite(el.duration) && el.duration > 0 ? el : null;
+  }
+
+  function currentMediaTime() {
+    const el = mediaEl();
+    if (!el) return null;
+    const t = Number(el.currentTime);
+    return Number.isFinite(t) ? t : null;
+  }
+
+  function mediaDuration() {
+    const el = mediaEl();
+    if (el && Number.isFinite(el.duration) && el.duration > 0) return el.duration;
+    const meta = view.mediaMeta || {};
+    if (isFiniteNumber(meta.duration) && meta.duration > 0) return meta.duration;
+    const est = estDurationMs();
+    return isFiniteNumber(est) && est > 0 ? est / 1000 : 0;
+  }
+
+  function isMediaPlaying() {
+    const el = mediaEl();
+    return !!(el && !el.paused && !el.ended);
+  }
+
+  function mediaUrl(path) {
+    return `/api/media?path=${encodeURIComponent(path)}`;
+  }
+
+  function frameUrl(path, t) {
+    const secs = isFiniteNumber(t) && t > 0 ? t : 0;
+    return `/api/frame?path=${encodeURIComponent(path)}&t=${secs.toFixed(3)}`;
+  }
+
+  function classifyStage(doc) {
+    const ext = extOf(doc.path);
+    if (doc.kind === 'image properties' || IMAGE_EXTS.includes(ext)) return 'image';
+    const vCount = trackCount('video') || 0;
+    const aCount = trackCount('audio') || 0;
+    if (VIDEO_EXTS.includes(ext) || vCount > 0) return 'video';
+    if (AUDIO_EXTS.includes(ext) || aCount > 0) return 'audio';
+    return 'unsupported';
+  }
+
+  function stopRaf() {
+    if (view.rafId) {
+      window.cancelAnimationFrame(view.rafId);
+      view.rafId = 0;
+    }
+  }
+
+  function teardownAudioGraph() {
+    const audio = view.audio;
+    view.audio = null;
+    if (!audio) return;
+    try {
+      if (audio.ctx && audio.ctx.state !== 'closed') audio.ctx.close();
+    } catch (_) {
+      /* context already closed */
+    }
+  }
+
+  function teardownMedia() {
+    stopRaf();
+    teardownAudioGraph();
+    const media = view.media;
+    if (media && media.element && typeof media.element.pause === 'function') {
+      try {
+        media.element.pause();
+        media.element.removeAttribute('src');
+        if (typeof media.element.load === 'function') media.element.load();
+      } catch (_) {
+        /* detached element */
+      }
+    }
+    view.media = null;
+    view.mediaKey = '';
+    view.mediaMeta = { width: 0, height: 0, duration: 0, ready: false };
+    const host = $('stage-media');
+    if (host) {
+      host.replaceChildren();
+      host.hidden = true;
+      host.dataset.kind = '';
+    }
+  }
+
+  function ensureAudioGraph() {
+    if (!mediaSupportsAudio()) return null;
+    if (view.audio) return view.audio;
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (!Ctor) return null;
+    try {
+      const ctx = new Ctor();
+      const source = ctx.createMediaElementSource(view.media.element);
+      const splitter = ctx.createChannelSplitter(2);
+      const analyserL = ctx.createAnalyser();
+      const analyserR = ctx.createAnalyser();
+      const analyserMono = ctx.createAnalyser();
+      for (const an of [analyserL, analyserR, analyserMono]) {
+        an.fftSize = 2048;
+        an.smoothingTimeConstant = 0.65;
+      }
+      // Main playback stays on the mono-path analyser (channel layout untouched).
+      source.connect(analyserMono);
+      analyserMono.connect(ctx.destination);
+      // Stereo split feeds L/R analysers; the zero-gain sink keeps them pulled
+      // by the rendering graph without doubling the audible output.
+      source.connect(splitter);
+      splitter.connect(analyserL, 0);
+      splitter.connect(analyserR, 1);
+      const sink = ctx.createGain();
+      sink.gain.value = 0;
+      analyserL.connect(sink);
+      analyserR.connect(sink);
+      sink.connect(ctx.destination);
+      view.audio = {
+        ctx, source, splitter, analyserL, analyserR, analyserMono,
+        bufL: new Float32Array(analyserL.fftSize),
+        bufR: new Float32Array(analyserR.fftSize),
+        bufMono: new Float32Array(analyserMono.fftSize),
+      };
+      return view.audio;
+    } catch (_) {
+      view.audio = null;
+      return null;
+    }
+  }
+
+  function onMediaMetadata() {
+    if (!view.doc) return;
+    renderStage();
+    renderInspector();
+    renderTimeDock();
+    updateTransportState();
+    updateTransportReadout();
+    requestDraw();
+  }
+
+  function onMediaPlay() {
+    const audio = ensureAudioGraph();
+    if (audio && audio.ctx.state === 'suspended') {
+      const resumed = audio.ctx.resume();
+      if (resumed && typeof resumed.catch === 'function') resumed.catch(() => {});
+    }
+    updateTransportState();
+    startRafLoop();
+  }
+
+  function onMediaPause() {
+    updateTransportState();
+    requestDraw();
+  }
+
+  function buildStageMedia(doc) {
+    const host = $('stage-media');
+    if (!host) return;
+    const kind = classifyStage(doc);
+    const path = doc.path;
+    host.replaceChildren();
+    host.hidden = false;
+    host.dataset.kind = kind;
+    const inner = $('stage-screen-inner');
+    if (inner) inner.hidden = true;
+    view.mediaKey = `${path}|${doc.format || ''}|${doc.kind || ''}`;
+    view.mediaMeta = { width: 0, height: 0, duration: 0, ready: false };
+    teardownAudioGraph();
+
+    const wireMedia = (element, mediaKind) => {
+      view.media = { key: view.mediaKey, kind: mediaKind, element };
+      element.className = mediaKind === 'video' ? 'stage-video' : 'stage-audio';
+      if (mediaKind === 'audio') {
+        const card = el('div', 'stage-audio-card');
+        const heading = el('div', 'stage-audio-head');
+        heading.append(el('strong', null, doc['file name'] || baseName(path) || 'Audio'), el('span', null, `${doc.format || 'Audio'} · ${isFiniteNumber(doc['sample rate']) ? `${doc['sample rate']} Hz` : 'audio track'}`));
+        card.append(heading, element);
+        host.append(card);
+      } else {
+        host.append(element);
+      }
+      const meta = view.mediaMeta;
+      const syncMeta = () => {
+        const dur = Number(element.duration);
+        if (Number.isFinite(dur) && dur > 0) meta.duration = dur;
+        if (mediaKind === 'video' && element.videoWidth > 0 && element.videoHeight > 0) {
+          meta.width = element.videoWidth;
+          meta.height = element.videoHeight;
+        }
+        meta.ready = true;
+        onMediaMetadata();
+      };
+      element.addEventListener('loadedmetadata', syncMeta);
+      element.addEventListener('durationchange', syncMeta);
+      element.addEventListener('play', onMediaPlay);
+      element.addEventListener('pause', onMediaPause);
+      element.addEventListener('ended', onMediaPause);
+      element.addEventListener('timeupdate', () => {
+        if (!view.rafId) updateTransportReadout();
+      });
+      element.addEventListener('seeked', () => {
+        updateTransportReadout();
+        requestDraw();
+      });
+      element.addEventListener('error', () => {
+        if (mediaKind === 'video') {
+          const at = Number.isFinite(Number(element.currentTime)) && Number(element.currentTime) > 0 ? Number(element.currentTime) : 0;
+          showFrameFallback(doc, at, 'Container not playable in this browser — showing an FFmpeg frame via /api/frame.');
+        } else {
+          showStageMessage(`Cannot play ${doc.format || 'this audio container'} directly in this browser. The file was inspected, but no media element is available for playback.`);
+        }
+      });
+      element.volume = clamp01(Number($('volume').value) / 100);
+      element.muted = $('t-mute').getAttribute('aria-pressed') === 'true';
+      element.loop = !!view.prefs.loop;
+      try {
+        element.playbackRate = view.prefs.speed;
+      } catch (_) {
+        /* rate unsupported */
+      }
+    };
+
+    if (kind === 'video') {
+      const video = document.createElement('video');
+      video.controls = true;
+      video.playsInline = true;
+      video.preload = 'metadata';
+      video.src = mediaUrl(path);
+      video.setAttribute('aria-label', `Video player for ${doc['file name'] || baseName(path)}`);
+      wireMedia(video, 'video');
+    } else if (kind === 'audio') {
+      const audio = document.createElement('audio');
+      audio.controls = true;
+      audio.preload = 'metadata';
+      audio.src = mediaUrl(path);
+      audio.setAttribute('aria-label', `Audio player for ${doc['file name'] || baseName(path)}`);
+      wireMedia(audio, 'audio');
+    } else if (kind === 'image') {
+      const img = document.createElement('img');
+      img.className = 'stage-image';
+      img.alt = doc['file name'] || baseName(path) || 'Image preview';
+      img.src = mediaUrl(path);
+      view.media = { key: view.mediaKey, kind: 'image', element: img };
+      host.append(img);
+      const onImg = () => {
+        const meta = view.mediaMeta;
+        meta.width = img.naturalWidth || 0;
+        meta.height = img.naturalHeight || 0;
+        meta.ready = true;
+        onMediaMetadata();
+      };
+      img.addEventListener('load', onImg);
+      img.addEventListener('error', () => showFrameFallback(doc, 0, 'Image preview failed in the browser — trying an FFmpeg frame.'));
+      if (img.complete && img.naturalWidth) window.setTimeout(onImg, 0);
+    } else {
+      showFrameFallback(doc, 0, 'Container is not directly playable — showing an FFmpeg frame via /api/frame.');
+    }
+  }
+
+  function showFrameFallback(doc, t, label) {
+    stopRaf();
+    teardownAudioGraph();
+    if (view.media && view.media.element && typeof view.media.element.pause === 'function') {
+      try { view.media.element.pause(); } catch (_) { /* already detached */ }
+    }
+    const host = $('stage-media');
+    if (!host) return;
+    host.replaceChildren();
+    host.hidden = false;
+    host.dataset.kind = 'frame';
+    const inner = $('stage-screen-inner');
+    if (inner) inner.hidden = true;
+    const wrap = el('figure', 'stage-frame-wrap');
+    const img = document.createElement('img');
+    img.className = 'stage-frame';
+    img.alt = `Frame preview for ${doc['file name'] || baseName(doc.path) || 'media'}`;
+    img.src = frameUrl(doc.path, t);
+    wrap.append(img, el('figcaption', 'stage-caption', label || 'Frame preview'));
+    host.append(wrap);
+    view.media = { key: view.mediaKey, kind: 'frame', element: img };
+    const onFrame = () => {
+      if (img.naturalWidth > 0) {
+        view.mediaMeta.width = img.naturalWidth;
+        view.mediaMeta.height = img.naturalHeight;
+        view.mediaMeta.ready = true;
+        onMediaMetadata();
+      }
+    };
+    img.addEventListener('load', onFrame);
+    img.addEventListener('error', () => {
+      showStageMessage('No playable preview: this browser cannot decode the container and FFmpeg frame extraction is unavailable or failed.');
+    });
+    if (img.complete && img.naturalWidth) window.setTimeout(onFrame, 0);
+  }
+
+  function showStageMessage(text) {
+    stopRaf();
+    teardownAudioGraph();
+    if (view.media && view.media.element && typeof view.media.element.pause === 'function') {
+      try { view.media.element.pause(); } catch (_) { /* already detached */ }
+    }
+    const host = $('stage-media');
+    if (host) {
+      host.replaceChildren();
+      host.hidden = false;
+      host.dataset.kind = 'message';
+      host.append(el('div', 'stage-message', text));
+    }
+    view.media = { key: view.mediaKey, kind: 'message', element: null };
+    renderStage();
+    updateTransportState();
+    requestDraw();
+  }
+
+  function ensureStageMedia(doc) {
+    const host = $('stage-media');
+    const inner = $('stage-screen-inner');
+    if (!doc) {
+      if (view.media || view.mediaKey) teardownMedia();
+      if (host) {
+        host.replaceChildren();
+        host.hidden = true;
+        host.dataset.kind = '';
+      }
+      if (inner) inner.hidden = false;
+      return;
+    }
+    const key = `${doc.path}|${doc.format || ''}|${doc.kind || ''}`;
+    if (view.mediaKey === key && view.media) {
+      if (inner) inner.hidden = true;
+      if (host) host.hidden = false;
+      return;
+    }
+    teardownMedia();
+    buildStageMedia(doc);
+  }
+
+  /* ------------------------------------------------------ meters + scopes */
+
+  function audioPeakRms(buffer) {
+    let peak = 0;
+    let sum = 0;
+    for (let i = 0; i < buffer.length; i += 1) {
+      const v = buffer[i];
+      const a = v < 0 ? -v : v;
+      if (a > peak) peak = a;
+      sum += v * v;
+    }
+    return { peak, rms: Math.sqrt(sum / Math.max(1, buffer.length)) };
+  }
+
+  function readAudioLevels() {
+    const audio = view.audio;
+    if (!audio) return null;
+    audio.analyserL.getFloatTimeDomainData(audio.bufL);
+    audio.analyserR.getFloatTimeDomainData(audio.bufR);
+    audio.analyserMono.getFloatTimeDomainData(audio.bufMono);
+    const l = audioPeakRms(audio.bufL);
+    let r = audioPeakRms(audio.bufR);
+    if (view.doc && view.doc.channels === 1 && r.peak < 1e-6) r = l;
+    return { l, r, bufL: audio.bufL, bufR: audio.bufR, bufMono: audio.bufMono, playing: isMediaPlaying() };
+  }
+
+  function dbText(level) {
+    if (!isFiniteNumber(level) || level <= 1e-4) return '-60.0 dB';
+    const db = 20 * Math.log10(Math.min(1, level));
+    return `${Math.max(-60, db).toFixed(1)} dB`;
+  }
+
+  function dbNorm(level) {
+    if (!isFiniteNumber(level) || level <= 1e-4) return 0;
+    const db = 20 * Math.log10(Math.min(1, level));
+    return clamp01((db + 60) / 60);
+  }
+
+  function drawMeters(levels) {
+    const canvas = $('meters-canvas');
+    if (!canvas) return;
+    const g = canvas.getContext('2d');
+    if (!g) return;
+    const W = canvas.width;
+    const H = canvas.height;
+    g.clearRect(0, 0, W, H);
+    g.fillStyle = '#070b11';
+    g.fillRect(0, 0, W, H);
+    const top = 16;
+    const bottom = H - 26;
+    const plotH = bottom - top;
+    const left = 46;
+    g.font = '10px ui-monospace, monospace';
+    g.textBaseline = 'middle';
+    for (const db of [0, -6, -12, -24, -48, -60]) {
+      const y = top + plotH * (-db / 60);
+      g.strokeStyle = 'rgba(148, 178, 214, 0.16)';
+      g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(left, y);
+      g.lineTo(W - 12, y);
+      g.stroke();
+      g.fillStyle = '#8ba0b8';
+      g.textAlign = 'right';
+      g.fillText(String(db), left - 8, y);
+    }
+    const l = levels ? levels.l : { peak: 0, rms: 0 };
+    const r = levels ? levels.r : { peak: 0, rms: 0 };
+    const barW = 44;
+    const xL = left + 26;
+    const xR = xL + barW + 38;
+    const drawBar = (x, label, stats) => {
+      g.fillStyle = 'rgba(255, 255, 255, 0.045)';
+      g.fillRect(x, top, barW, plotH);
+      const rmsH = plotH * dbNorm(stats.rms);
+      const peakH = plotH * dbNorm(stats.peak);
+      const grad = g.createLinearGradient(0, bottom, 0, top);
+      grad.addColorStop(0, '#3ddc97');
+      grad.addColorStop(0.6, '#3ddc97');
+      grad.addColorStop(0.74, '#ffb454');
+      grad.addColorStop(0.9, '#ff6b6b');
+      grad.addColorStop(1, '#ff6b6b');
+      g.fillStyle = grad;
+      g.fillRect(x, bottom - rmsH, barW, rmsH);
+      if (peakH > 0) {
+        g.fillStyle = 'rgba(255, 255, 255, 0.9)';
+        g.fillRect(x, bottom - peakH - 2, barW, 2);
+      }
+      g.fillStyle = '#c6d6e8';
+      g.textAlign = 'center';
+      g.font = '600 12px ui-sans-serif, system-ui, sans-serif';
+      g.fillText(label, x + barW / 2, bottom + 15);
+    };
+    drawBar(xL, 'L', l);
+    drawBar(xR, 'R', r);
+    g.textAlign = 'left';
+    g.font = '10px ui-monospace, monospace';
+    g.fillStyle = '#6f849c';
+    g.fillText('0 dBFS', left, H - 6);
+  }
+
+  function updateMetersPanel(levels) {
+    const l = levels ? levels.l : { peak: 0, rms: 0 };
+    const r = levels ? levels.r : { peak: 0, rms: 0 };
+    $('meter-l-value').textContent = dbText(l.peak);
+    $('meter-r-value').textContent = dbText(r.peak);
+    $('meter-l-rms').textContent = dbText(l.rms);
+    $('meter-r-rms').textContent = dbText(r.rms);
+    const playing = isMediaPlaying();
+    $('meters-mode-tag').textContent = levels ? (playing ? 'LIVE' : 'PAUSED') : 'IDLE';
+    let stateText;
+    if (!view.doc) stateText = 'No document open.';
+    else if (!mediaSupportsAudio()) stateText = 'This document has no playable audio element in the browser.';
+    else if (!view.audio) stateText = 'Audio graph starts on Play (WebAudio MediaElementSource).';
+    else if (playing) stateText = 'Reading live AnalyserNode data from the playing stream.';
+    else stateText = 'Paused — showing the last analysed window.';
+    $('meters-state').textContent = stateText;
+    drawMeters(levels);
+  }
+
+  function beginScope(g, W, H) {
+    g.clearRect(0, 0, W, H);
+    g.fillStyle = '#070b11';
+    g.fillRect(0, 0, W, H);
+    g.strokeStyle = 'rgba(148, 178, 214, 0.12)';
+    g.lineWidth = 1;
+    for (let i = 1; i < 4; i += 1) {
+      const y = Math.round((H * i) / 4) + 0.5;
+      g.beginPath();
+      g.moveTo(0, y);
+      g.lineTo(W, y);
+      g.stroke();
+    }
+    for (let i = 1; i < 8; i += 1) {
+      const x = Math.round((W * i) / 8) + 0.5;
+      g.beginPath();
+      g.moveTo(x, 0);
+      g.lineTo(x, H);
+      g.stroke();
+    }
+  }
+
+  function drawWaveColumn(g, x0, width, H, buf, color) {
+    g.strokeStyle = color;
+    g.lineWidth = 1.4;
+    g.beginPath();
+    const len = buf.length;
+    for (let px = 0; px < width; px += 1) {
+      const idx = Math.min(len - 1, Math.floor((px / Math.max(1, width - 1)) * (len - 1)));
+      const y = H / 2 - buf[idx] * (H * 0.42);
+      if (px === 0) g.moveTo(x0 + px, y);
+      else g.lineTo(x0 + px, y);
+    }
+    g.stroke();
+  }
+
+  function drawAudioLuma(g, W, H, levels) {
+    beginScope(g, W, H);
+    const mono = levels.bufMono;
+    g.strokeStyle = '#4cc9f0';
+    g.lineWidth = 1.6;
+    g.beginPath();
+    const len = mono.length;
+    for (let x = 0; x < W; x += 1) {
+      const idx = Math.min(len - 1, Math.floor((x / (W - 1)) * (len - 1)));
+      const y = H / 2 - mono[idx] * (H * 0.42);
+      if (x === 0) g.moveTo(x, y);
+      else g.lineTo(x, y);
+    }
+    g.stroke();
+  }
+
+  function drawAudioVector(g, W, H, levels) {
+    beginScope(g, W, H);
+    const L = levels.bufL;
+    const R = levels.bufR;
+    const len = Math.min(L.length, R.length);
+    g.fillStyle = 'rgba(255, 180, 84, 0.55)';
+    const step = Math.max(1, Math.floor(len / 700));
+    for (let i = 0; i < len; i += step) {
+      const x = W / 2 + R[i] * W * 0.4;
+      const y = H / 2 - L[i] * H * 0.4;
+      g.fillRect(x, y, 1.6, 1.6);
+    }
+    g.strokeStyle = 'rgba(148, 178, 214, 0.3)';
+    g.lineWidth = 1;
+    g.beginPath();
+    g.moveTo(W / 2, 0);
+    g.lineTo(W / 2, H);
+    g.moveTo(0, H / 2);
+    g.lineTo(W, H / 2);
+    g.stroke();
+  }
+
+  function monoBuffer(levels) {
+    if (levels.bufMono && levels.bufMono.length) return levels.bufMono;
+    const len = Math.min(levels.bufL.length, levels.bufR.length);
+    const out = new Float32Array(len);
+    for (let i = 0; i < len; i += 1) out[i] = (levels.bufL[i] + levels.bufR[i]) / 2;
+    return out;
+  }
+
+  function drawAudioParade(g, W, H, levels) {
+    beginScope(g, W, H);
+    const colW = Math.floor(W / 3);
+    const mono = monoBuffer(levels);
+    const rightBuf = view.doc && view.doc.channels === 1 ? levels.bufL : levels.bufR;
+    drawWaveColumn(g, 0, colW, H, levels.bufL, 'rgba(76, 201, 240, 0.9)');
+    drawWaveColumn(g, colW, colW, H, rightBuf, 'rgba(255, 180, 84, 0.9)');
+    drawWaveColumn(g, colW * 2, W - colW * 2, H, mono, 'rgba(61, 220, 151, 0.9)');
+    g.strokeStyle = 'rgba(148, 178, 214, 0.25)';
+    g.beginPath();
+    g.moveTo(colW + 0.5, 0);
+    g.lineTo(colW + 0.5, H);
+    g.moveTo(colW * 2 + 0.5, 0);
+    g.lineTo(colW * 2 + 0.5, H);
+    g.stroke();
+  }
+
+  function captureFramePixels() {
+    const media = view.media;
+    if (!media) return null;
+    const el = media.element;
+    if (!el) return null;
+    let sw = 0;
+    let sh = 0;
+    if (media.kind === 'video' && el.readyState >= 2) {
+      sw = el.videoWidth;
+      sh = el.videoHeight;
+    } else if ((media.kind === 'image' || media.kind === 'frame') && el.complete && el.naturalWidth) {
+      sw = el.naturalWidth;
+      sh = el.naturalHeight;
+    }
+    if (!sw || !sh) return null;
+    const canvas = view.scratchCanvas || (view.scratchCanvas = document.createElement('canvas'));
+    const w = 128;
+    const h = Math.max(1, Math.round((128 * sh) / sw));
+    canvas.width = w;
+    canvas.height = h;
+    const g = canvas.getContext('2d', { willReadFrequently: true });
+    if (!g) return null;
+    try {
+      g.drawImage(el, 0, 0, w, h);
+      const data = g.getImageData(0, 0, w, h).data;
+      return { w, h, data };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function drawFrameLuma(g, W, H, frame) {
+    beginScope(g, W, H);
+    const { w, h, data } = frame;
+    g.fillStyle = 'rgba(76, 201, 240, 0.36)';
+    for (let y = 0; y < h; y += 2) {
+      for (let x = 0; x < w; x += 1) {
+        const i = (y * w + x) * 4;
+        const luma = (0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2]) / 255;
+        const px = (x / (w - 1)) * (W - 2) + 1;
+        const py = (1 - luma) * (H - 8) + 4;
+        g.fillRect(px, py, 1.4, 1.4);
+      }
+    }
+  }
+
+  function drawFrameVector(g, W, H, frame) {
+    beginScope(g, W, H);
+    const { w, h, data } = frame;
+    g.fillStyle = 'rgba(255, 180, 84, 0.42)';
+    for (let y = 0; y < h; y += 2) {
+      for (let x = 0; x < w; x += 2) {
+        const i = (y * w + x) * 4;
+        const r = data[i];
+        const gr = data[i + 1];
+        const b = data[i + 2];
+        const cb = -0.168736 * r - 0.331264 * gr + 0.5 * b;
+        const cr = 0.5 * r - 0.418688 * gr - 0.081312 * b;
+        const px = W / 2 + (cr / 127.5) * (W * 0.42);
+        const py = H / 2 - (cb / 127.5) * (H * 0.42);
+        g.fillRect(px, py, 1.5, 1.5);
+      }
+    }
+    g.strokeStyle = 'rgba(148, 178, 214, 0.25)';
+    g.lineWidth = 1;
+    g.beginPath();
+    g.moveTo(W / 2, 0);
+    g.lineTo(W / 2, H);
+    g.moveTo(0, H / 2);
+    g.lineTo(W, H / 2);
+    g.stroke();
+  }
+
+  function drawFrameParade(g, W, H, frame) {
+    beginScope(g, W, H);
+    const { w, h, data } = frame;
+    const colW = W / 3;
+    const colors = [
+      ['rgba(255, 107, 107, 0.38)', 0],
+      ['rgba(61, 220, 151, 0.36)', 1],
+      ['rgba(76, 201, 240, 0.38)', 2],
+    ];
+    for (const [color, ch] of colors) {
+      g.fillStyle = color;
+      const x0 = ch * colW;
+      for (let y = 0; y < h; y += 2) {
+        for (let x = 0; x < w; x += 2) {
+          const i = (y * w + x) * 4;
+          const v = data[i + ch] / 255;
+          const px = x0 + (x / Math.max(1, w - 1)) * (colW - 3) + 1.5;
+          const py = (1 - v) * (H - 8) + 4;
+          g.fillRect(px, py, 1.3, 1.3);
+        }
+      }
+    }
+    g.strokeStyle = 'rgba(148, 178, 214, 0.25)';
+    g.lineWidth = 1;
+    g.beginPath();
+    g.moveTo(colW + 0.5, 0);
+    g.lineTo(colW + 0.5, H);
+    g.moveTo(colW * 2 + 0.5, 0);
+    g.lineTo(colW * 2 + 0.5, H);
+    g.stroke();
+  }
+
+  function drawIdleScope(g, W, H, label) {
+    beginScope(g, W, H);
+    g.strokeStyle = 'rgba(148, 178, 214, 0.35)';
+    g.lineWidth = 1.2;
+    g.beginPath();
+    g.moveTo(0, H / 2);
+    g.lineTo(W, H / 2);
+    g.stroke();
+    g.fillStyle = 'rgba(139, 160, 184, 0.8)';
+    g.font = '11px ui-monospace, monospace';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    g.fillText(label, W / 2, H / 2 - 14);
+  }
+
+  function drawScopes(levels) {
+    const luma = $('scope-luma');
+    const vector = $('scope-vector');
+    const parade = $('scope-parade');
+    if (!luma || !vector || !parade) return;
+    const gL = luma.getContext('2d');
+    const gV = vector.getContext('2d');
+    const gP = parade.getContext('2d');
+    if (!gL || !gV || !gP) return;
+    const W = luma.width;
+    const H = luma.height;
+    const tag = $('scope-mode-tag');
+    const metaL = $('scope-luma-meta');
+    const metaV = $('scope-vector-meta');
+    const metaP = $('scope-parade-meta');
+
+    const audioLive = !!(levels && levels.playing);
+    const frame = audioLive ? null : captureFramePixels();
+    if (audioLive) {
+      drawAudioLuma(gL, W, H, levels);
+      drawAudioVector(gV, W, H, levels);
+      drawAudioParade(gP, W, H, levels);
+      tag.textContent = 'AUDIO LIVE';
+      metaL.textContent = 'Live audio waveform (mono mix)';
+      metaV.textContent = 'L/R Lissajous phase';
+      metaP.textContent = 'L · R · mono parade';
+      return;
+    }
+    if (frame) {
+      drawFrameLuma(gL, W, H, frame);
+      drawFrameVector(gV, W, H, frame);
+      drawFrameParade(gP, W, H, frame);
+      tag.textContent = 'FRAME PIXELS';
+      metaL.textContent = `Luma from ${frame.w}×${frame.h} frame pixels`;
+      metaV.textContent = 'Cb/Cr chroma plot from frame pixels';
+      metaP.textContent = 'R · G · B parade from frame pixels';
+      return;
+    }
+    if (levels) {
+      drawAudioLuma(gL, W, H, levels);
+      drawAudioVector(gV, W, H, levels);
+      drawAudioParade(gP, W, H, levels);
+      tag.textContent = 'AUDIO HOLD';
+      metaL.textContent = 'Paused audio waveform';
+      metaV.textContent = 'L/R Lissajous phase';
+      metaP.textContent = 'L · R · mono parade';
+      return;
+    }
+    drawIdleScope(gL, W, H, 'No signal — press Play');
+    drawIdleScope(gV, W, H, 'No signal — press Play');
+    drawIdleScope(gP, W, H, 'No signal — press Play');
+    tag.textContent = 'IDLE';
+    metaL.textContent = 'Oscilloscope waveform';
+    metaV.textContent = 'Chroma / phase plot';
+    metaP.textContent = 'RGB / channel parade';
+  }
+
+  function drawMonitor() {
+    const levels = readAudioLevels();
+    if (view.dockTab === 'meters') updateMetersPanel(levels);
+    if (view.dockTab === 'scopes') drawScopes(levels);
+  }
+
+  function startRafLoop() {
+    if (view.rafId) return;
+    const tick = () => {
+      view.rafId = 0;
+      updateTransportReadout();
+      drawMonitor();
+      if (isMediaPlaying()) view.rafId = window.requestAnimationFrame(tick);
+    };
+    view.rafId = window.requestAnimationFrame(tick);
+  }
+
+  function requestDraw() {
+    if (view.rafId) return;
+    if (!view.doc && view.dockTab !== 'meters' && view.dockTab !== 'scopes') return;
+    view.rafId = window.requestAnimationFrame(() => {
+      view.rafId = 0;
+      updateTransportReadout();
+      drawMonitor();
+    });
+  }
+
+  /* -------------------------------------------------------- transport seek */
+
+  function seekTo(seconds) {
+    const el = mediaEl();
+    if (!el) return false;
+    const target = Math.max(0, Number(seconds) || 0);
+    const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : null;
+    const clamped = dur !== null ? Math.min(target, dur) : target;
+    try {
+      el.currentTime = clamped;
+    } catch (_) {
+      return false;
+    }
+    updateTransportReadout();
+    requestDraw();
+    return true;
+  }
+
+  function stepFrames(delta) {
+    const el = mediaEl();
+    if (!el) return false;
+    const base = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+    try {
+      el.pause();
+    } catch (_) {
+      /* ignore */
+    }
+    return seekTo(base + delta / fpsRate());
+  }
+
+  function applyLocalCommand(command) {
+    const el = mediaEl();
+    const cmd = String(command || '').trim();
+    if (cmd === 'play') {
+      if (el) {
+        const audio = ensureAudioGraph();
+        if (audio && audio.ctx.state === 'suspended') {
+          const p = audio.ctx.resume();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        }
+        const played = el.play();
+        if (played && typeof played.catch === 'function') played.catch(() => {});
+      }
+      return;
+    }
+    if (cmd === 'pause') {
+      if (el) el.pause();
+      return;
+    }
+    if (cmd === 'loop on') {
+      if (el) el.loop = true;
+      updateTransportState();
+      return;
+    }
+    if (cmd === 'loop off') {
+      if (el) el.loop = false;
+      updateTransportState();
+      return;
+    }
+    if (!el) return;
+    if (cmd === 'step forward') {
+      stepFrames(1);
+      return;
+    }
+    if (cmd === 'step backward') {
+      stepFrames(-1);
+      return;
+    }
+    const skip = /^skip (backward|forward) (\d+(?:\.\d+)?)$/.exec(cmd);
+    if (skip) {
+      const delta = Number(skip[2]) * (skip[1] === 'forward' ? 1 : -1);
+      const base = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+      seekTo(base + delta);
+      return;
+    }
+    if (cmd === 'jump to start') {
+      seekTo(0);
+      return;
+    }
+    if (cmd === 'jump to end') {
+      seekTo(mediaDuration());
+      return;
+    }
+    if (cmd.startsWith('jump to ')) {
+      const raw = cmd.slice('jump to '.length).trim();
+      const secs = parseTimeSeconds(raw);
+      if (secs !== null) seekTo(secs);
+    }
+  }
+
+  /* ---------------------------------------------------- time dock + overlays */
+
   function renderTimeDock() {
     const doc = view.doc;
     const est = estDurationMs();
-    $('dock-time-display').textContent = doc ? '00:00:00:00' : '—';
+    const live = currentMediaTime();
+    $('dock-time-display').textContent = doc ? formatTimecode(live !== null ? live : 0, fpsRate()) : '—';
     $('dock-time-source').textContent = doc ? (doc['file name'] || baseName(doc.path) || 'Document timeline') : '—';
     $('dock-time-start').textContent = doc ? '00:00:00:00' : '—';
-    $('dock-time-duration').textContent = doc && isFiniteNumber(est) ? formatDuration(est) : '—';
-    $('dock-time-fps').textContent = doc ? (videoRateText(doc) || '—') : '—';
+    const dur = mediaDuration();
+    $('dock-time-duration').textContent = doc ? (dur > 0 ? formatDuration(dur * 1000) : (isFiniteNumber(est) ? formatDuration(est) : '—')) : '—';
+    $('dock-time-fps').textContent = doc ? fpsLabel(doc) : '—';
+    const tag = $('dock-time-tag');
+    if (tag) tag.textContent = doc ? (isMediaPlaying() ? 'PLAYING' : 'DOCUMENT') : 'IDLE';
+  }
+
+  /* -------------------------------------------------- export (FFmpeg form) */
+
+  function exportPresetLabel(preset) {
+    return {
+      copy: 'copy (remux)',
+      'mp4-h264-aac': 'mp4-h264-aac',
+      'webm-vp9-opus': 'webm-vp9-opus',
+    }[preset] || preset;
+  }
+
+  function exportOutputExt(preset, sourcePath) {
+    if (preset === 'mp4-h264-aac') return 'mp4';
+    if (preset === 'webm-vp9-opus') return 'webm';
+    return extOf(sourcePath) || 'mkv';
+  }
+
+  function suggestOutputPath(sourcePath, preset, dirOverride) {
+    const base = baseName(sourcePath) || 'output';
+    const ext = exportOutputExt(preset, sourcePath);
+    const stem = base.lastIndexOf('.') > 0 ? base.slice(0, base.lastIndexOf('.')) : base;
+    const dir = (dirOverride !== undefined ? dirOverride : view.prefs.exportDir) || dirName(sourcePath);
+    return joinPath(dir, `${stem}_export.${ext}`);
+  }
+
+  function readOptionalSeconds(id) {
+    const input = $(id);
+    if (!input) return { value: null };
+    const raw = input.value.trim();
+    if (raw === '') return { value: null };
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) {
+      return { error: `${id === 'export-start' ? 'Start' : 'End'} must be a non-negative number of seconds.` };
+    }
+    return { value: n };
+  }
+
+  function buildExportArgs(preset, start, end) {
+    const args = [];
+    if (isFiniteNumber(start) && start > 0) args.push('-ss', String(start));
+    if (isFiniteNumber(end)) {
+      if (isFiniteNumber(start) && start > 0) args.push('-t', String(Math.max(0, end - start)));
+      else args.push('-to', String(end));
+    }
+    if (preset === 'mp4-h264-aac') {
+      args.push('-c:v', 'libx264', '-preset', 'medium', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart');
+    } else if (preset === 'webm-vp9-opus') {
+      args.push('-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '32', '-c:a', 'libopus', '-b:a', '128k');
+    } else {
+      args.push('-map', '0', '-c', 'copy');
+    }
+    return args;
+  }
+
+  function updateExportArgsPreview() {
+    const box = $('export-args-preview');
+    if (!box) return;
+    const doc = view.doc;
+    if (!doc) {
+      box.textContent = 'Select a document to preview the FFmpeg arguments.';
+      return;
+    }
+    const preset = $('export-preset').value;
+    const start = readOptionalSeconds('export-start').value;
+    const end = readOptionalSeconds('export-end').value;
+    const args = buildExportArgs(preset, start, end);
+    const output = $('export-output').value.trim() || suggestOutputPath(doc.path, preset);
+    box.textContent = `ffmpeg -y -i "${doc.path}" ${args.join(' ')} "${output}"`;
+  }
+
+  function updateExportControls() {
+    const run = $('export-run');
+    const tag = $('export-status-tag');
+    if (run) run.disabled = !!view.exportBusy || !view.doc;
+    if (tag) tag.textContent = view.exportBusy ? 'RUNNING' : 'READY';
+  }
+
+  function syncExportForm(resetPreset) {
+    const presetSel = $('export-preset');
+    if (!presetSel) return;
+    const doc = view.doc;
+    if (resetPreset) {
+      presetSel.value = EXPORT_PRESETS.includes(view.prefs.exportPreset) ? view.prefs.exportPreset : 'copy';
+      view.exportOutputTouched = false;
+    }
+    if (!doc) {
+      updateExportControls();
+      updateExportArgsPreview();
+      return;
+    }
+    if (!view.exportOutputTouched) {
+      $('export-output').value = suggestOutputPath(doc.path, presetSel.value);
+    }
+    updateExportControls();
+    updateExportArgsPreview();
   }
 
   function renderExportRows() {
     const box = $('export-rows');
+    if (!box) return;
     box.replaceChildren();
     const doc = view.doc;
     let container = '—';
     let video = '—';
     let audio = '—';
     let timecode = '—';
+    let restrictions = 'No document';
     if (doc) {
       container = [doc.format, doc['major brand']].filter(Boolean).join(' · ') || '—';
       const vc = trackCount('video');
@@ -1206,53 +2425,155 @@
       const acodec = codecList('audio codecs')[0] || (doc.format === 'WAV' ? 'PCM' : null);
       audio = ac ? `${ac} track(s)${acodec ? ` · ${acodec}` : ''}` : 'No Audio';
       timecode = '00:00:00:00';
+      restrictions = 'Not reported by probes';
     }
     const rows = [
       ['Container:', container],
       ['Video:', video],
       ['Audio:', audio],
       ['Timecode:', timecode],
-      ['Restrictions:', doc ? '—' : 'No document'],
+      ['Restrictions:', restrictions],
     ];
     for (const [label, value] of rows) {
       const row = el('div', 'export-row');
-      const edit = el('button', 'btn btn-ghost btn-xs', 'Edit');
-      edit.type = 'button';
-      edit.disabled = true;
-      edit.title = EDIT_DISABLED_TITLE;
-      row.append(el('span', 'export-label', label), el('span', 'export-value', value), edit);
+      row.append(el('span', 'export-label', label), el('span', 'export-value', value));
       box.append(row);
     }
   }
 
+  function renderExportJobs() {
+    const box = $('export-jobs');
+    if (!box) return;
+    box.replaceChildren();
+    const jobs = view.exportJobs;
+    const countTag = $('export-job-count');
+    if (countTag) countTag.textContent = jobs.length ? `${jobs.length} job${jobs.length === 1 ? '' : 's'}` : 'No jobs';
+    if (!jobs.length) {
+      const empty = el('div', 'export-jobs-empty');
+      empty.append(el('b', null, 'No export jobs.'), el('span', null, 'Started jobs appear here with their output path, size or error.'));
+      box.append(empty);
+      return;
+    }
+    for (const job of jobs) {
+      const row = el('div', `export-job is-${job.status}`);
+      const head = el('div', 'export-job-head');
+      head.append(
+        el('span', 'export-job-title', `Job #${job.id} · ${exportPresetLabel(job.preset)}`),
+        el('span', 'export-job-state', job.status === 'running' ? 'Running…' : job.status === 'ok' ? 'Done' : 'Error'),
+      );
+      const out = el('div', 'export-job-path', `→ ${job.output}`);
+      const detail = el('div', 'export-job-detail');
+      if (job.status === 'running') detail.textContent = `ffmpeg ${job.args.join(' ')}`;
+      else if (job.status === 'ok') detail.textContent = isFiniteNumber(job.size) ? `Saved ${formatBytes(job.size)} (${job.size} bytes)` : 'Saved (size unavailable)';
+      else detail.textContent = job.error || 'Export failed';
+      row.append(head, out, detail);
+      box.append(row);
+    }
+  }
+
+  async function runExport() {
+    const errorBox = $('export-error');
+    hideBanner(errorBox);
+    const doc = view.doc;
+    if (!doc) {
+      showBanner(errorBox, 'Open a document before exporting.');
+      return;
+    }
+    if (view.exportBusy) return;
+    const input = doc.path;
+    const output = $('export-output').value.trim();
+    const preset = $('export-preset').value;
+    if (!output) {
+      showBanner(errorBox, 'Enter an output path.');
+      $('export-output').focus();
+      return;
+    }
+    if (output.toLowerCase() === input.toLowerCase()) {
+      showBanner(errorBox, 'Output path must differ from the input file.');
+      return;
+    }
+    const startRes = readOptionalSeconds('export-start');
+    if (startRes.error) {
+      showBanner(errorBox, startRes.error);
+      return;
+    }
+    const endRes = readOptionalSeconds('export-end');
+    if (endRes.error) {
+      showBanner(errorBox, endRes.error);
+      return;
+    }
+    if (isFiniteNumber(startRes.value) && isFiniteNumber(endRes.value) && endRes.value <= startRes.value) {
+      showBanner(errorBox, 'End must be greater than Start.');
+      return;
+    }
+    const args = buildExportArgs(preset, startRes.value, endRes.value);
+    const id = ++view.exportSeq;
+    const job = { id, preset, input, output, args, status: 'running', size: null, error: '' };
+    view.exportJobs.unshift(job);
+    view.exportBusy = true;
+    updateExportControls();
+    renderExportJobs();
+    setStatus(`Export #${id} running — ${exportPresetLabel(preset)} → ${output}`, 'info');
+    try {
+      const data = await fetchJson('/api/transcode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input, output, args }),
+      });
+      job.status = 'ok';
+      job.size = isFiniteNumber(data.size) ? data.size : null;
+      setConnection('online', 'API online');
+      setStatus(`Export #${id} complete → ${output}${job.size !== null ? ` (${formatBytes(job.size)})` : ''}`, 'ok');
+    } catch (err) {
+      job.status = 'error';
+      job.error = err.message;
+      setStatus(`Export #${id} failed: ${err.message}`, 'error');
+      if (err.status === undefined) setConnection('offline', 'API offline');
+    } finally {
+      view.exportBusy = false;
+      updateExportControls();
+      renderExportJobs();
+    }
+  }
+
+  /* ------------------------------------------------------- stage + timeline */
+
   function renderStage() {
     const doc = view.doc;
     const facts = $('stage-facts');
-    facts.replaceChildren();
+    if (!facts) return;
     if (!doc) {
+      ensureStageMedia(null);
       $('stage-format').textContent = 'NO MEDIA';
       $('stage-name').textContent = 'No document open';
       $('stage-path').textContent = '';
       $('stage-headline').textContent = 'No document open';
       $('stage-sub').textContent = 'Choose Open… or run start server <port> <file> in the Engine Console.';
       $('status-doc').textContent = 'No document';
+      facts.replaceChildren();
       renderTimelineRuler(null);
+      updateTimelineStrip();
       return;
     }
+    ensureStageMedia(doc);
     const est = estDurationMs();
+    const durSec = mediaDuration();
+    const durMs = durSec > 0 ? durSec * 1000 : est;
     const size = isFiniteNumber(doc.size) ? doc.size : null;
     $('stage-format').textContent = doc.format || 'MEDIA';
     $('stage-name').textContent = doc['file name'] || baseName(doc.path) || 'Untitled';
     $('stage-path').textContent = doc.path || '';
-    $('stage-headline').textContent = `${doc.format || 'Media'} ${doc.kind === 'image properties' ? 'image' : 'container'}`;
-    $('stage-sub').textContent = `${isFiniteNumber(est) ? formatDuration(est) : 'duration —'} · ${isFiniteNumber(size) ? formatBytes(size) : 'size —'} · stage preview is a placeholder in this build`;
+    const kind = view.media ? view.media.kind : classifyStage(doc);
+    const kindLabel = kind === 'video' ? 'video player' : kind === 'audio' ? 'audio player' : kind === 'image' ? 'image' : kind === 'frame' ? 'frame preview via /api/frame' : 'preview unavailable';
+    $('stage-sub').textContent = `${isFiniteNumber(est) ? formatDuration(est) : 'duration —'} · ${isFiniteNumber(size) ? formatBytes(size) : 'size —'} · ${kindLabel}`;
+    facts.replaceChildren();
     const addFact = (label, value) => {
       if (value === null || value === undefined || value === '') return;
       const chip = el('span', 'fact');
       chip.append(document.createTextNode(`${label} `), el('b', null, String(value)));
       facts.append(chip);
     };
-    addFact('Duration', isFiniteNumber(est) ? formatDuration(est) : null);
+    addFact('Duration', isFiniteNumber(durMs) ? formatDuration(durMs) : null);
     addFact('Size', isFiniteNumber(size) ? formatBytes(size) : null);
     const vCount = trackCount('video');
     const aCount = trackCount('audio');
@@ -1265,16 +2586,23 @@
     const aCodecs = codecList('audio codecs');
     if (aCodecs.length) addFact('Audio codec', aCodecs.join(', '));
     if (isFiniteNumber(doc.width) && isFiniteNumber(doc.height)) addFact('Dimensions', `${doc.width} × ${doc.height}`);
+    const meta = view.mediaMeta || {};
+    if (meta.width && meta.height) addFact('Media size', `${meta.width} × ${meta.height}`);
     $('status-doc').textContent = doc['file name'] || baseName(doc.path) || doc.format || 'Document open';
-    renderTimelineRuler(est);
+    renderTimelineRuler(durMs);
+    updateTimelineStrip();
   }
 
   function renderTimelineRuler(estMs) {
     const ruler = $('timeline-ruler');
+    if (!ruler) return;
     ruler.replaceChildren();
-    for (const f of [0, 0.25, 0.5, 0.75, 1]) {
-      const tick = el('span', 'ruler-tick', isFiniteNumber(estMs) ? formatClock(estMs * f) : (f === 0 ? '0:00' : ''));
-      if (f === 1) {
+    const zoom = Math.max(0, Math.min(4, Number(view.timelineZoom) || 1));
+    const divisions = [2, 4, 6, 8, 10][zoom] || 4;
+    for (let i = 0; i <= divisions; i += 1) {
+      const f = divisions === 0 ? 0 : i / divisions;
+      const tick = el('span', 'ruler-tick', isFiniteNumber(estMs) ? formatClock(estMs * f) : (i === 0 ? '0:00' : ''));
+      if (i === divisions) {
         tick.style.left = 'auto';
         tick.style.right = '4px';
         tick.style.borderLeft = '0';
@@ -1283,6 +2611,42 @@
       }
       ruler.append(tick);
     }
+  }
+
+  function updateTimelineStrip() {
+    const placeholder = $('timeline-placeholder');
+    const legend = $('timeline-legend');
+    if (!placeholder || !legend) return;
+    const doc = view.doc;
+    if (!doc) {
+      placeholder.textContent = 'No document open.';
+      placeholder.hidden = false;
+      legend.textContent = '';
+      return;
+    }
+    const est = estDurationMs();
+    const durSec = mediaDuration() || (isFiniteNumber(est) ? est / 1000 : 0);
+    const mode = view.timelineMode || ($('timeline-display') && $('timeline-display').value) || 'gop';
+    const avg = derivedAvgBitrate(doc);
+    let text = '';
+    let legendText = '';
+    if (mode === 'datarate') {
+      text = `Average bitrate ${formatBitrate(avg) || '—'} · ${isFiniteNumber(doc.size) ? formatBytes(doc.size) : '—'} over ${formatClock(durSec * 1000)}`;
+      legendText = `avg ${formatBitrate(avg) || '—'}`;
+    } else if (mode === 'flags') {
+      const eng = view.engine || {};
+      text = `Engine session: loop ${eng.loop_on ? 'on' : 'off'} · captions ${eng.captions && eng.captions.enabled ? 'on' : 'off'} · meters ${eng.streaming_meters ? 'on' : 'off'}`;
+      legendText = 'session flags';
+    } else if (mode === 'waveforms') {
+      text = view.audio ? 'Live audio analysis is drawn in the Scopes and Meters panels; click the timeline to seek.' : 'Play media to build the WebAudio analysis graph for live waveforms.';
+      legendText = 'live scopes';
+    } else {
+      text = `${Math.max(1, Math.round(durSec * fpsRate()))} estimated frames at ${fpsLabel(doc)} · GOP frame types are not reported by the probes`;
+      legendText = `I — P — B — · ${fpsLabel(doc)}`;
+    }
+    placeholder.textContent = text;
+    placeholder.hidden = false;
+    legend.textContent = legendText;
   }
 
   function renderOverlays() {
@@ -1304,32 +2668,92 @@
       ['DURATION', isFiniteNumber(est) ? formatDuration(est) : '—'],
       ['SIZE', isFiniteNumber(doc.size) ? formatBytes(doc.size) : '—'],
     ]);
-    fill($('overlay-meta'), [['FRAME METADATA', 'not reported in this build']]);
+    const cur = el('span', 'overlay-chip');
+    cur.id = 'overlay-current';
+    const t = currentMediaTime();
+    cur.append(document.createTextNode('TIME '), el('b', null, formatTimecode(t !== null ? t : 0, fpsRate())));
+    $('overlay-stats').append(cur);
+    const ev = engineVideo();
+    const meta = view.mediaMeta || {};
+    const dims = meta.width && meta.height
+      ? `${meta.width}×${meta.height}`
+      : (ev ? `${ev.encoded_width}×${ev.encoded_height}` : '—');
+    fill($('overlay-meta'), [
+      ['SOURCE', dims],
+      ['DISPLAY', ev ? `${ev.display_width}×${ev.display_height}` : dims],
+      ['RATE', fpsLabel(doc)],
+    ]);
     const eng = view.engine || {};
+    const el = mediaEl();
+    const speed = el && isFiniteNumber(el.playbackRate) ? `${el.playbackRate}×` : `${view.prefs.speed}× (default)`;
+    const audioText = el ? (el.muted ? 'MUTED' : `${Math.round((isFiniteNumber(el.volume) ? el.volume : 0.8) * 100)}%`) : '—';
     fill($('overlay-badges'), [
-      ['SPEED', '—'],
-      ['EXPOSURE', '—'],
-      ['INTERLACE', '—'],
-      ['LOOP', eng.loop_on ? 'ON' : 'OFF'],
+      ['STATE', isMediaPlaying() ? 'PLAYING' : 'PAUSED'],
+      ['SPEED', speed],
+      ['VOLUME', audioText],
+      ['LOOP', (el ? el.loop : eng.loop_on) ? 'ON' : 'OFF'],
       ['GUTTERS', eng.gutters ? 'ON' : 'OFF'],
     ]);
   }
 
+  function updateTransportReadout() {
+    const doc = view.doc;
+    const el = seekableMedia();
+    const fps = fpsRate();
+    if (el) {
+      const t = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+      const dur = el.duration;
+      $('tc-current').textContent = formatTimecode(t, fps);
+      if (!view.scrubbing) $('scrubber').value = String(Math.round(clamp01(t / dur) * 1000));
+      const pct = clamp01(t / dur) * 100;
+      const playhead = $('timeline-playhead');
+      if (playhead) playhead.style.left = `${pct}%`;
+      const dockTime = $('dock-time-display');
+      if (dockTime) dockTime.textContent = formatTimecode(t, fps);
+      const dockTag = $('dock-time-tag');
+      if (dockTag) dockTag.textContent = isMediaPlaying() ? 'PLAYING' : 'DOCUMENT';
+      const overlayCur = $('overlay-current');
+      if (overlayCur) overlayCur.replaceChildren(document.createTextNode('TIME '), el('b', null, formatTimecode(t, fps)));
+    } else {
+      $('tc-current').textContent = '00:00:00:00';
+      const playhead = $('timeline-playhead');
+      if (playhead) playhead.style.left = '0%';
+    }
+    const dur = mediaDuration();
+    const est = estDurationMs();
+    $('tc-total').textContent = doc ? (dur > 0 ? formatDuration(dur * 1000) : (isFiniteNumber(est) ? formatDuration(est) : '—')) : '—';
+  }
+
   function updateTransportState() {
     const eng = view.engine || {};
-    const est = estDurationMs();
-    $('tc-total').textContent = view.doc && isFiniteNumber(est) ? formatDuration(est) : '—';
+    const el = mediaEl();
+    const seekable = seekableMedia();
     const loopBtn = $('t-loop');
-    const loopOn = !!eng.loop_on;
+    const loopOn = el ? !!el.loop : !!eng.loop_on;
     loopBtn.setAttribute('aria-pressed', loopOn ? 'true' : 'false');
-    loopBtn.title = loopOn ? 'Loop is on (click → Engine: loop off)' : 'Loop is off (click → Engine: loop on)';
+    loopBtn.title = loopOn ? 'Loop is on (click → loop off)' : 'Loop is off (click → loop on)';
+    const scrubber = $('scrubber');
+    scrubber.disabled = !seekable;
+    scrubber.title = seekable ? 'Seek within the loaded media' : 'Load a playable video/audio element to scrub';
+    const canAudio = mediaSupportsAudio();
+    const muteBtn = $('t-mute');
+    muteBtn.disabled = !canAudio;
+    const muted = !!(el && el.muted);
+    muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+    muteBtn.title = canAudio ? (muted ? 'Unmute player audio' : 'Mute player audio') : 'No playable audio element';
+    const volume = $('volume');
+    volume.disabled = !canAudio;
+    if (canAudio && el) volume.value = String(Math.round((isFiniteNumber(el.volume) ? el.volume : 0.8) * 100));
+    const playBtn = $('transport').querySelector('[data-cmd="play"]');
+    if (playBtn) playBtn.classList.toggle('is-playing', isMediaPlaying());
     const flags = [];
-    if (eng.loop_on) flags.push('Loop On');
+    if (loopOn) flags.push('Loop On');
     if (eng.loop_trim) flags.push('Loop Trim');
     if (eng.captions && eng.captions.enabled) flags.push('Captions On');
     if (eng.streaming_audio) flags.push('Audio Stream');
     if (eng.streaming_meters) flags.push('Meters');
     if (eng.gutters) flags.push('Gutters On');
+    if (el && isMediaPlaying()) flags.push('Playing');
     const chip = $('stage-state');
     if (flags.length) {
       chip.textContent = flags.join(' · ');
@@ -1359,11 +2783,23 @@
     renderAnalysisPanel();
     renderTimeDock();
     renderExportRows();
+    const docPath = view.doc ? view.doc.path : '';
+    if (docPath !== view.exportDocPath) {
+      view.exportDocPath = docPath;
+      view.exportOutputTouched = false;
+      view.marks = { in: null, out: null };
+      if (view.doc) syncExportForm(true);
+    }
+    syncExportForm(false);
+    updateExportControls();
+    renderExportJobs();
     renderOverlays();
     renderWelcomeState();
     updateTransportState();
+    updateTransportReadout();
     applyInspectorTab();
     applyDockTab();
+    requestDraw();
   }
 
   function applyScreen() {
@@ -1448,6 +2884,7 @@
     view.dockTab = tab;
     if (view.dockCollapsed) setDockCollapsed(false);
     applyDockTab();
+    requestDraw();
     if (tab === 'hdr') scheduleHdr();
     if (tab === 'console' && opts && opts.focus) {
       const input = $('console-input');
@@ -1505,8 +2942,10 @@
     log.scrollTop = log.scrollHeight;
   }
 
-  async function runEngineCommand(command, sourceLabel) {
+  async function runEngineCommand(command, sourceLabel, opts) {
     const label = sourceLabel || command;
+    // Playback commands also drive the real media element; Engine dispatch still runs.
+    if (!opts || opts.local !== false) applyLocalCommand(command);
     try {
       const data = await fetchJson('/api/command', {
         method: 'POST',
@@ -1596,13 +3035,7 @@
       button.dataset.label = item.label;
       button.append(el('span', 'menu-item-label', item.label));
       if (item.chord) button.append(el('kbd', 'menu-chord', item.chord));
-      if (item.planned) {
-        button.disabled = true;
-        button.classList.add('is-planned');
-        button.dataset.planned = 'true';
-        button.title = 'Planned — not available in this build';
-        button.append(el('span', 'menu-tag', 'planned'));
-      } else if (item.command) {
+      if (item.command) {
         button.dataset.command = item.command;
       } else if (item.action) {
         button.dataset.action = item.action;
@@ -1651,6 +3084,149 @@
     if (button) button.setAttribute('aria-expanded', 'false');
   }
 
+  async function copyText(text, label) {
+    const value = String(text);
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(value);
+      } else {
+        const area = document.createElement('textarea');
+        area.value = value;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.append(area);
+        area.select();
+        const ok = document.execCommand && document.execCommand('copy');
+        area.remove();
+        if (!ok) throw new Error('clipboard unavailable');
+      }
+      setStatus(`Copied ${label}: ${value.length > 90 ? `${value.slice(0, 87)}…` : value}`, 'ok');
+    } catch (err) {
+      setStatus(`Copy failed: ${err.message}`, 'error');
+    }
+  }
+
+  function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.rel = 'noopener';
+    document.body.append(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  function inspectorReport() {
+    return {
+      product: 'OpenSight',
+      version: view.version,
+      exportedAt: new Date().toISOString(),
+      document: view.doc,
+      analysis: view.analysis,
+      engine: view.engine,
+      marks: view.marks,
+    };
+  }
+
+  async function exportCurrentFrame() {
+    if (!view.doc) {
+      setStatus('Open a document before exporting a frame.', 'error');
+      return;
+    }
+    const t = currentMediaTime();
+    const at = t !== null ? t : 0;
+    const stem = (view.doc['file name'] || baseName(view.doc.path) || 'frame').replace(/\.[^.]+$/, '');
+    setStatus(`Extracting frame at ${at.toFixed(3)} s via FFmpeg…`, 'info');
+    try {
+      const res = await fetch(frameUrl(view.doc.path, at), { cache: 'no-store' });
+      if (!res.ok) {
+        let message = `Frame extraction failed (HTTP ${res.status})`;
+        try {
+          const data = await res.json();
+          if (data && data.error) message = data.error;
+        } catch (_) {
+          /* non-JSON error body */
+        }
+        throw new Error(message);
+      }
+      const blob = await res.blob();
+      const name = `${stem}_frame_${at.toFixed(2)}s.png`;
+      downloadBlob(blob, name);
+      setConnection('online', 'API online');
+      setStatus(`Frame exported → ${name} (${formatBytes(blob.size)})`, 'ok');
+    } catch (err) {
+      setStatus(`Frame export failed: ${err.message}`, 'error');
+    }
+  }
+
+  function downloadInspectorReport() {
+    if (!view.doc) {
+      setStatus('Open a document before exporting a report.', 'error');
+      return;
+    }
+    const stem = (view.doc['file name'] || baseName(view.doc.path) || 'document').replace(/\.[^.]+$/, '');
+    const blob = new Blob([JSON.stringify(inspectorReport(), null, 2)], { type: 'application/json' });
+    const name = `${stem}_inspector.json`;
+    downloadBlob(blob, name);
+    setStatus(`Inspector report exported → ${name} (${formatBytes(blob.size)})`, 'ok');
+  }
+
+  function setMark(which) {
+    if (!view.doc) {
+      setStatus('Open a document before setting marks.', 'error');
+      return;
+    }
+    const t = currentMediaTime();
+    if (t === null) {
+      setStatus('Marks need a playable video or audio element.', 'error');
+      return;
+    }
+    view.marks[which] = t;
+    if (which === 'in') $('export-start').value = t.toFixed(3);
+    else $('export-end').value = t.toFixed(3);
+    updateExportArgsPreview();
+    renderInspector();
+    setStatus(`Mark ${which === 'in' ? 'In' : 'Out'} set at ${formatTimecode(t, fpsRate())} (${t.toFixed(3)} s)`, 'ok');
+  }
+
+  function clearMarks() {
+    view.marks = { in: null, out: null };
+    $('export-start').value = '';
+    $('export-end').value = '';
+    updateExportArgsPreview();
+    renderInspector();
+    setStatus('Trim marks cleared.', 'info');
+  }
+
+  function toggleMute() {
+    const el = mediaEl();
+    if (!el) {
+      setStatus('No playable audio element to mute.', 'error');
+      return;
+    }
+    el.muted = !el.muted;
+    updateTransportState();
+    if (view.inspectorTab === 'audio') renderInspector();
+    if (view.overlays) renderOverlays();
+    setStatus(el.muted ? 'Player muted.' : 'Player unmuted.', 'info');
+  }
+
+  function nudgeVolume(delta) {
+    const el = mediaEl();
+    if (!el) {
+      setStatus('No playable audio element for volume changes.', 'error');
+      return;
+    }
+    const next = clamp01((isFiniteNumber(el.volume) ? el.volume : 0.8) + delta);
+    el.volume = next;
+    updateTransportState();
+    if (view.overlays) renderOverlays();
+    setStatus(`Volume ${Math.round(next * 100)}%.`, 'info');
+  }
+
   function runAction(action, sourceLabel, extra) {
     if (!action) return;
     if (action.startsWith('inspector:')) {
@@ -1696,13 +3272,77 @@
       case 'toggle-overlays':
         ensureWorkspace();
         view.overlays = !view.overlays;
+        view.prefs.overlays = view.overlays;
+        savePreferences();
         renderOverlays();
-        setStatus(`Overlay badges ${view.overlays ? 'shown' : 'hidden'}`, 'info');
+        setStatus(`Overlay badges ${view.overlays ? 'shown' : 'hidden'} (saved in preferences)`, 'info');
         break;
       case 'focus-timeline':
         ensureWorkspace();
         $('timeline-strip').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-        setStatus('Timeline strip — placeholder layers (not decoded in this build)', 'info');
+        setStatus('Timeline — click or drag the strip to seek; the playhead follows the player.', 'info');
+        break;
+      case 'preferences':
+        openPreferences();
+        break;
+      case 'copy-timecode': {
+        const t = currentMediaTime();
+        copyText(formatTimecode(t !== null ? t : 0, fpsRate()), 'timecode');
+        break;
+      }
+      case 'copy-frame-url': {
+        if (!view.doc) {
+          setStatus('Open a document before copying a frame URL.', 'error');
+          break;
+        }
+        const t = currentMediaTime();
+        copyText(`${window.location.origin}${frameUrl(view.doc.path, t !== null ? t : 0)}`, 'frame URL');
+        break;
+      }
+      case 'copy-inspector': {
+        if (!view.doc) {
+          setStatus('Open a document before copying the inspector report.', 'error');
+          break;
+        }
+        copyText(JSON.stringify(inspectorReport(), null, 2), 'inspector report');
+        break;
+      }
+      case 'mark-in':
+        setMark('in');
+        break;
+      case 'mark-out':
+        setMark('out');
+        break;
+      case 'clear-marks':
+        clearMarks();
+        break;
+      case 'stop-playback': {
+        const el = mediaEl();
+        if (el) {
+          try { el.pause(); } catch (_) { /* ignore */ }
+        }
+        seekTo(0);
+        updateTransportState();
+        setStatus('Playback stopped at 00:00:00:00.', 'info');
+        break;
+      }
+      case 'mute-toggle':
+        toggleMute();
+        break;
+      case 'volume-up':
+        nudgeVolume(0.05);
+        break;
+      case 'volume-down':
+        nudgeVolume(-0.05);
+        break;
+      case 'export-frame':
+        exportCurrentFrame();
+        break;
+      case 'export-inspector':
+        downloadInspectorReport();
+        break;
+      case 'shortcuts':
+        setStatus('Chords: Space Play/Pause · ←/→ Step frame · Shift+←/→ Skip 10 s · L Loop · M Mute · Alt+1…6 Inspector tabs · Esc Close menu', 'info');
         break;
       case 'about':
         setStatus(`OpenSight ${view.version || '0.1.0'} — clean-room media inspector, Engine console and HDR tone-map calculator. All processing stays on this machine.`, 'info');
@@ -1993,10 +3633,36 @@
         applySessionEdit(apply);
         return;
       }
+      const markGo = event.target.closest('[data-mark-seek]');
+      if (markGo && !markGo.disabled) {
+        const key = markGo.dataset.markSeek;
+        const value = view.marks[key];
+        if (isFiniteNumber(value) && seekTo(value)) {
+          setStatus(`Seek to Mark ${key === 'in' ? 'In' : 'Out'} → ${formatTimecode(value, fpsRate())}`, 'ok');
+        }
+        return;
+      }
+      const uiAction = event.target.closest('[data-ui-action]');
+      if (uiAction && !uiAction.disabled) {
+        runAction(uiAction.dataset.uiAction, 'Inspector ▸ Trim');
+        return;
+      }
       const commandButton = event.target.closest('[data-command]');
       if (commandButton && !commandButton.disabled) {
         runEngineCommand(commandButton.dataset.command, commandButton.dataset.enginelabel || `Inspector ▸ ${commandButton.dataset.command}`);
       }
+    });
+
+    $('inspector-body').addEventListener('change', (event) => {
+      const box = event.target.closest('[data-audio-mute]');
+      if (!box) return;
+      const el = mediaEl();
+      if (!el) return;
+      el.muted = !!box.checked;
+      updateTransportState();
+      if (view.inspectorTab === 'audio') renderInspector();
+      if (view.overlays) renderOverlays();
+      setStatus(el.muted ? 'Audio muted from Inspector.' : 'Audio unmuted from Inspector.', 'info');
     });
 
     $('insp-export').addEventListener('click', (event) => {
@@ -2067,8 +3733,31 @@
     });
 
     $('t-loop').addEventListener('click', () => {
-      const on = !!(view.engine && view.engine.loop_on);
+      const el = mediaEl();
+      const on = el ? !!el.loop : !!(view.engine && view.engine.loop_on);
       runEngineCommand(on ? 'loop off' : 'loop on', `Transport ▸ ${on ? 'Loop Off' : 'Loop On'}`);
+    });
+
+    $('t-mute').addEventListener('click', toggleMute);
+    $('volume').addEventListener('input', () => {
+      const el = mediaEl();
+      if (!el) return;
+      el.volume = clamp01(Number($('volume').value) / 100);
+      if (el.volume > 0 && el.muted) el.muted = false;
+      updateTransportState();
+      if (view.inspectorTab === 'audio') renderInspector();
+      if (view.overlays) renderOverlays();
+    });
+
+    const scrubber = $('scrubber');
+    scrubber.addEventListener('pointerdown', () => { view.scrubbing = true; });
+    scrubber.addEventListener('pointerup', () => { view.scrubbing = false; });
+    scrubber.addEventListener('change', () => { view.scrubbing = false; });
+    scrubber.addEventListener('input', () => {
+      const el = seekableMedia();
+      if (!el) return;
+      const frac = clamp01(Number(scrubber.value) / 1000);
+      seekTo(frac * el.duration);
     });
 
     for (const tab of document.querySelectorAll('.jump-tab')) {
@@ -2084,7 +3773,154 @@
         return;
       }
       const label = { time: 'Time', frames: 'Frame Count', timecode: 'Timecode' }[view.jumpMode] || 'Jump';
-      runEngineCommand(`jump to ${value}`, `Jump ▸ ${label}`);
+      let target = null;
+      if (view.jumpMode === 'frames') {
+        const frames = Number(value);
+        if (Number.isFinite(frames) && frames >= 0) target = frames / fpsRate();
+      } else if (view.jumpMode === 'timecode') {
+        target = parseTimecodeSeconds(value);
+      } else {
+        target = parseTimeSeconds(value);
+      }
+      const seekable = seekableMedia();
+      if (seekable && target !== null) {
+        seekTo(target);
+        setStatus(`Jump ▸ ${label} ${value} → player ${formatTimecode(target, fpsRate())}`, 'ok');
+      } else if (!seekable) {
+        setStatus(`Jump ▸ ${label} sent to Engine (no seekable player loaded).`, 'info');
+      } else {
+        setStatus(`Jump ▸ ${label}: "${value}" could not be parsed for the player; sent to Engine.`, 'error');
+      }
+      runEngineCommand(`jump to ${value}`, `Jump ▸ ${label}`, { local: false });
+    });
+
+    const display = $('timeline-display');
+    if (display) {
+      display.addEventListener('change', () => {
+        view.timelineMode = display.value;
+        updateTimelineStrip();
+      });
+    }
+    const zoom = $('timeline-zoom');
+    if (zoom) {
+      zoom.addEventListener('input', () => {
+        view.timelineZoom = Number(zoom.value);
+        renderTimelineRuler(mediaDuration() > 0 ? mediaDuration() * 1000 : estDurationMs());
+      });
+    }
+    const timelineBody = $('timeline-body');
+    if (timelineBody) {
+      timelineBody.addEventListener('click', (event) => {
+        const el = seekableMedia();
+        if (!el) return;
+        const rect = timelineBody.getBoundingClientRect();
+        if (!rect.width) return;
+        const frac = clamp01((event.clientX - rect.left) / rect.width);
+        seekTo(frac * el.duration);
+        setStatus(`Timeline seek → ${formatTimecode(frac * el.duration, fpsRate())}`, 'info');
+      });
+    }
+  }
+
+  function bindExport() {
+    const preset = $('export-preset');
+    if (preset) {
+      preset.addEventListener('change', () => {
+        if (!view.exportOutputTouched && view.doc) {
+          $('export-output').value = suggestOutputPath(view.doc.path, preset.value);
+        }
+        updateExportArgsPreview();
+      });
+    }
+    const output = $('export-output');
+    if (output) {
+      output.addEventListener('input', () => {
+        view.exportOutputTouched = true;
+        updateExportArgsPreview();
+      });
+    }
+    for (const id of ['export-start', 'export-end']) {
+      const input = $(id);
+      if (input) {
+        input.addEventListener('input', () => {
+          hideBanner($('export-error'));
+          updateExportArgsPreview();
+        });
+      }
+    }
+    const run = $('export-run');
+    if (run) run.addEventListener('click', () => { runExport(); });
+    const reset = $('export-cancel');
+    if (reset) {
+      reset.addEventListener('click', () => {
+        hideBanner($('export-error'));
+        view.exportOutputTouched = false;
+        $('export-start').value = '';
+        $('export-end').value = '';
+        if (view.doc) $('export-output').value = suggestOutputPath(view.doc.path, preset ? preset.value : view.prefs.exportPreset);
+        updateExportArgsPreview();
+        setStatus('Export form reset.', 'info');
+      });
+    }
+    const clear = $('export-clear');
+    if (clear) {
+      clear.addEventListener('click', () => {
+        if (view.exportBusy) {
+          setStatus('Cannot clear while an export job is running.', 'error');
+          return;
+        }
+        view.exportJobs = [];
+        renderExportJobs();
+        setStatus('Export job list cleared.', 'info');
+      });
+    }
+  }
+
+  function bindShortcuts() {
+    const ALT_TABS = ['container', 'video', 'audio', 'subtitles', 'time', 'flags'];
+    document.addEventListener('keydown', (event) => {
+      if (event.defaultPrevented) return;
+      if (event.altKey && !event.ctrlKey && !event.metaKey) {
+        const idx = Number(event.key) - 1;
+        if (idx >= 0 && idx < ALT_TABS.length) {
+          event.preventDefault();
+          runAction(`inspector:${ALT_TABS[idx]}`, 'Shortcut');
+        }
+        return;
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) return;
+      const dialog = $('pref-dialog');
+      if (dialog && dialog.open) return;
+      if (openMenuId) return;
+      if (event.key === ' ' || event.code === 'Space') {
+        if (!mediaEl()) return;
+        event.preventDefault();
+        const cmd = isMediaPlaying() ? 'pause' : 'play';
+        runEngineCommand(cmd, `Shortcut ▸ ${cmd === 'play' ? 'Play' : 'Pause'}`);
+        return;
+      }
+      if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+        if (!mediaEl()) return;
+        event.preventDefault();
+        const dir = event.key === 'ArrowRight' ? 1 : -1;
+        const cmd = event.shiftKey ? `skip ${dir > 0 ? 'forward' : 'backward'} 10` : `step ${dir > 0 ? 'forward' : 'backward'}`;
+        runEngineCommand(cmd, `Shortcut ▸ ${cmd}`);
+        return;
+      }
+      if (event.key === 'l' || event.key === 'L') {
+        const el = mediaEl();
+        if (!el) return;
+        event.preventDefault();
+        runEngineCommand(el.loop ? 'loop off' : 'loop on', 'Shortcut ▸ Loop');
+        return;
+      }
+      if (event.key === 'm' || event.key === 'M') {
+        if (!mediaEl()) return;
+        event.preventDefault();
+        toggleMute();
+      }
     });
   }
 
@@ -2265,12 +4101,16 @@
 
   function init() {
     loadRecents();
+    loadPreferences();
     renderMenus();
     bindMenus();
+    bindShortcuts();
     bindWelcome();
     bindDock();
     bindInspector();
     bindTransport();
+    bindExport();
+    bindPreferences();
     bindConsole();
     bindHdr();
     renderWorkspace();

@@ -170,7 +170,8 @@
             </div>
 
             <div class="stage-screen" id="stage-screen">
-              <div class="stage-screen-inner">
+              <div class="stage-media" id="stage-media" hidden></div>
+              <div class="stage-screen-inner" id="stage-screen-inner">
                 <svg class="stage-mark" viewBox="0 0 64 64" width="60" height="60" aria-hidden="true">
                   <path d="M7 32c7-11.5 15.4-17.3 25-17.3S50 20.5 57 32c-7 11.5-15.4 17.3-25 17.3S14 43.5 7 32Z" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linejoin="round"/>
                   <circle cx="32" cy="32" r="9.5" fill="none" stroke="currentColor" stroke-width="2.4"/>
@@ -202,15 +203,15 @@
               </div>
 
               <div class="transport-readout">
-                <span class="tc tc-current" id="tc-current" title="Current timecode (placeholder)">00:00:00:00</span>
-                <input type="range" class="scrubber" id="scrubber" min="0" max="1000" value="0" disabled aria-label="Scrubber (not available in this build)" title="Scrubber not available in this build">
+                <span class="tc tc-current" id="tc-current" title="Current timecode">00:00:00:00</span>
+                <input type="range" class="scrubber" id="scrubber" min="0" max="1000" value="0" disabled aria-label="Scrubber" title="Seek within the loaded media">
                 <span class="tc tc-total" id="tc-total" title="Document duration">—</span>
               </div>
 
               <div class="transport-aux">
-                <button type="button" class="tbtn" id="t-loop" title="Loop (Engine: loop on / loop off)" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-loop"/></svg><span class="sr-only">Toggle loop</span></button>
-                <button type="button" class="tbtn" id="t-mute" disabled title="Mute not available in this build"><svg class="icon" aria-hidden="true"><use href="#i-volume"/></svg><span class="sr-only">Mute</span></button>
-                <input type="range" class="volume" id="volume" min="0" max="100" value="80" disabled aria-label="Volume (not available in this build)" title="Volume not available in this build">
+                <button type="button" class="tbtn" id="t-loop" title="Loop playback" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#i-loop"/></svg><span class="sr-only">Toggle loop</span></button>
+                <button type="button" class="tbtn" id="t-mute" disabled title="Mute"><svg class="icon" aria-hidden="true"><use href="#i-volume"/></svg><span class="sr-only">Mute</span></button>
+                <input type="range" class="volume" id="volume" min="0" max="100" value="80" disabled aria-label="Volume" title="Playback volume">
               </div>
             </div>
 
@@ -226,22 +227,22 @@
                 <input id="jump-input" type="text" placeholder="00:00:01.000" spellcheck="false" autocomplete="off">
                 <button type="submit" class="btn btn-ghost btn-sm" id="jump-go">Go</button>
               </form>
-              <span class="jump-hint" id="jump-hint">Jumps via <code>jump to &lt;seconds&gt;</code>.</span>
+              <span class="jump-hint" id="jump-hint">Jumps the player and sends <code>jump to &lt;value&gt;</code> to the Engine.</span>
             </div>
 
-            <!-- TimelineView (collapsible timeline strip) -->
+            <!-- TimelineView (playhead follows the player; click to seek) -->
             <div class="timeline" id="timeline-strip">
               <div class="timeline-bar">
                 <label class="sr-only" for="timeline-display">Timeline display mode</label>
-                <select id="timeline-display" disabled title="Timeline display modes not available in this build">
-                  <option>GOP</option><option>Datarate</option><option>Flags</option><option>Audio Waveforms</option>
+                <select id="timeline-display" title="Timeline display mode">
+                  <option value="gop">GOP</option><option value="datarate">Datarate</option><option value="flags">Flags</option><option value="waveforms">Audio Waveforms</option>
                 </select>
-                <span class="timeline-zoom"><span>Zoom:</span><input type="range" id="timeline-zoom" min="0" max="4" step="1" value="1" disabled aria-label="Timeline zoom (not available in this build)" title="Timeline zoom not available in this build"></span>
-                <span class="gop-legend" aria-label="Frame type legend"><i class="dot dot-i"></i>I: — <i class="dot dot-p"></i>P: — <i class="dot dot-b"></i>B: —</span>
+                <span class="timeline-zoom"><span>Zoom:</span><input type="range" id="timeline-zoom" min="0" max="4" step="1" value="1" aria-label="Timeline zoom" title="Timeline tick density"></span>
+                <span class="gop-legend" id="timeline-legend" aria-label="Timeline legend"></span>
               </div>
-              <div class="timeline-body" id="timeline-body">
+              <div class="timeline-body" id="timeline-body" title="Click to seek">
                 <div class="timeline-ruler" id="timeline-ruler" aria-hidden="true"></div>
-                <div class="timeline-placeholder">Indexing… <span>timeline layers are not decoded in this build</span></div>
+                <div class="timeline-placeholder" id="timeline-placeholder">No document open</div>
                 <div class="timeline-playhead" id="timeline-playhead"></div>
               </div>
             </div>
@@ -277,14 +278,11 @@
             <button type="button" class="export-btn" id="insp-export" aria-haspopup="true" aria-expanded="false">
               <svg class="icon" aria-hidden="true"><use href="#i-export"/></svg> Export <svg class="icon icon-caret" aria-hidden="true"><use href="#i-chevron"/></svg>
             </button>
-            <span class="insp-footer-note" id="insp-footer-note">Export pipeline not built in this build</span>
+            <span class="insp-footer-note" id="insp-footer-note">Transcode &amp; frame export via the local FFmpeg bridge</span>
             <div class="export-menu" id="export-menu" role="menu" hidden>
-              <button type="button" class="menu-item" role="menuitem" disabled title="Export is not available in this build"><span class="menu-item-label">Movie…</span><span class="menu-tag">planned</span></button>
-              <button type="button" class="menu-item" role="menuitem" disabled title="Export is not available in this build"><span class="menu-item-label">Current Video Frame…</span><span class="menu-tag">planned</span></button>
-              <button type="button" class="menu-item" role="menuitem" disabled title="Export is not available in this build"><span class="menu-item-label">Flags…</span><span class="menu-tag">planned</span></button>
-              <button type="button" class="menu-item" role="menuitem" disabled title="Export is not available in this build"><span class="menu-item-label">Inspector Info…</span><span class="menu-tag">planned</span></button>
-              <div class="menu-sep"></div>
-              <button type="button" class="menu-item" role="menuitem" data-action="dock:export"><span class="menu-item-label">Open Export panel</span></button>
+              <button type="button" class="menu-item" role="menuitem" data-action="dock:export"><span class="menu-item-label">Export Movie / Transcode…</span></button>
+              <button type="button" class="menu-item" role="menuitem" data-action="export-frame"><span class="menu-item-label">Export Current Frame…</span></button>
+              <button type="button" class="menu-item" role="menuitem" data-action="export-inspector"><span class="menu-item-label">Export Inspector Report…</span></button>
             </div>
           </footer>
         </aside>
@@ -320,52 +318,51 @@
             <div id="analysis-body"></div>
           </section>
 
-          <!-- Scopes placeholder -->
+          <!-- Scopes: live audio waveform / frame-derived pixel scopes -->
           <section class="dock-panel" id="dock-panel-scopes" role="tabpanel" aria-labelledby="dock-tab-scopes" hidden>
             <div class="panel-head">
               <div>
                 <h3>Video Scopes</h3>
-                <p class="card-sub">Luma · Vector · Component Parade — placeholder surfaces; scope rendering is not built in this build.</p>
+                <p class="card-sub">Live waveform / oscilloscope from the playing audio stream; when no audio is playing, pixel-derived Luma, Vector and RGB Parade from the current video frame.</p>
               </div>
-              <span class="badge-planned">Planned</span>
+              <span class="card-tag" id="scope-mode-tag">IDLE</span>
             </div>
             <div class="scopes-grid">
               <div class="scope-tile" data-scope="luma">
-                <header><span>Luma</span><small>Waveform placeholder</small></header>
-                <div class="scope-canvas scope-luma" aria-hidden="true"></div>
-                <p>Not available in this build.</p>
+                <header><span>Luma</span><small id="scope-luma-meta">Oscilloscope waveform</small></header>
+                <canvas class="scope-canvas scope-luma" id="scope-luma" width="320" height="160" aria-label="Luma waveform scope"></canvas>
               </div>
               <div class="scope-tile" data-scope="vector">
-                <header><span>Vector</span><small>Chroma placeholder</small></header>
-                <div class="scope-canvas scope-vector" aria-hidden="true"></div>
-                <p>Not available in this build.</p>
+                <header><span>Vector</span><small id="scope-vector-meta">Chroma / phase plot</small></header>
+                <canvas class="scope-canvas scope-vector" id="scope-vector" width="320" height="160" aria-label="Vector scope"></canvas>
               </div>
               <div class="scope-tile" data-scope="parade">
-                <header><span>Component Parade</span><small>RGB parade placeholder</small></header>
-                <div class="scope-canvas scope-parade" aria-hidden="true"></div>
-                <p>Not available in this build.</p>
+                <header><span>Component Parade</span><small id="scope-parade-meta">RGB / channel parade</small></header>
+                <canvas class="scope-canvas scope-parade" id="scope-parade" width="320" height="160" aria-label="Component parade scope"></canvas>
               </div>
             </div>
           </section>
 
-          <!-- Meters placeholder -->
+          <!-- Meters: live L/R peak + RMS from WebAudio AnalyserNode -->
           <section class="dock-panel" id="dock-panel-meters" role="tabpanel" aria-labelledby="dock-tab-meters" hidden>
             <div class="panel-head">
               <div>
                 <h3>Audio Meters</h3>
-                <p class="card-sub">Peak / RMS meter placeholder — live meter data is not built in this build.</p>
+                <p class="card-sub">Live L/R peak and RMS levels read from a WebAudio AnalyserNode graph attached to the media element.</p>
               </div>
-              <span class="badge-planned">Planned</span>
+              <span class="card-tag" id="meters-mode-tag">IDLE</span>
             </div>
             <div class="meters-wrap">
-              <div class="meter-pair" aria-hidden="true">
-                <div class="meter-scale"><span>0</span><span>-6</span><span>-12</span><span>-24</span><span>-48</span></div>
-                <div class="meter"><div class="meter-bar"></div><span>L</span></div>
-                <div class="meter"><div class="meter-bar"></div><span>R</span></div>
-              </div>
+              <canvas class="meters-canvas" id="meters-canvas" width="340" height="190" aria-label="Live L/R peak meters"></canvas>
               <div class="meters-info">
-                <p><b>No meter stream displayed.</b></p>
-                <p>Audio ▸ Send Meters / Stop Meters toggle the Engine meter flag (<code>send meters</code>, <code>stop meters</code>); a rendered meter surface is planned.</p>
+                <div class="meters-readout">
+                  <div class="meter-num"><span>L peak</span><b id="meter-l-value">-60.0 dB</b></div>
+                  <div class="meter-num"><span>R peak</span><b id="meter-r-value">-60.0 dB</b></div>
+                  <div class="meter-num"><span>L RMS</span><b id="meter-l-rms">-60.0 dB</b></div>
+                  <div class="meter-num"><span>R RMS</span><b id="meter-r-rms">-60.0 dB</b></div>
+                </div>
+                <p id="meters-state">No audio stream connected.</p>
+                <p class="meters-hint">0 dBFS is full scale. Play media with an audio track to drive the meters; Mute in the transport only silences the output, the analyser still reads the source.</p>
               </div>
             </div>
           </section>
@@ -375,9 +372,9 @@
             <div class="panel-head">
               <div>
                 <h3>Time</h3>
-                <p class="card-sub">Timecode readout placeholder driven by the inspected document.</p>
+                <p class="card-sub">Current player timecode, document start, duration and frame rate.</p>
               </div>
-              <span class="badge-planned">Placeholder</span>
+              <span class="card-tag" id="dock-time-tag">DOCUMENT</span>
             </div>
             <div class="time-panel">
               <div class="timecode-display" id="dock-time-display">—</div>
@@ -387,35 +384,62 @@
                 <div><dt>Duration</dt><dd id="dock-time-duration">—</dd></div>
                 <div><dt>Frame rate</dt><dd id="dock-time-fps">—</dd></div>
               </dl>
-              <p class="placeholder-note">Live playback timecode is not available in this build; values reflect the inspected file.</p>
+              <p class="panel-note">The big timecode follows the media element while playing or seeking. Start defaults to 00:00:00:00 because the native probes do not report a start-timecode track.</p>
             </div>
           </section>
 
-          <!-- Export: two-beat flow placeholder -->
+          <!-- Export: real FFmpeg bridge form + job list -->
           <section class="dock-panel" id="dock-panel-export" role="tabpanel" aria-labelledby="dock-tab-export" hidden>
             <div class="panel-head">
               <div>
                 <h3>Export</h3>
-                <p class="card-sub">Two-beat flow: Export Details (settings) → Export Progress (jobs). Disabled — the export pipeline is not built in this build.</p>
+                <p class="card-sub">Two-beat flow: Export Details builds FFmpeg arguments and posts them to <code>/api/transcode</code>; Export Progress tracks the result.</p>
               </div>
-              <span class="badge-planned">Planned</span>
             </div>
             <div class="export-flow">
-              <div class="export-beat is-disabled" id="export-beat-settings">
-                <header class="beat-head"><span class="beat-num">1</span><h4>Export Details</h4><span class="badge-planned">Disabled</span></header>
+              <div class="export-beat" id="export-beat-settings">
+                <header class="beat-head"><span class="beat-num">1</span><h4>Export Details</h4><span class="card-tag" id="export-status-tag">READY</span></header>
                 <p class="beat-question">Export with the following parameters?</p>
+                <div class="export-form">
+                  <label class="export-field" for="export-output">
+                    <span>Output path</span>
+                    <input id="export-output" type="text" spellcheck="false" autocomplete="off" placeholder="C:\Media\clip_export.mp4">
+                  </label>
+                  <div class="export-field-row">
+                    <label class="export-field" for="export-preset">
+                      <span>Preset</span>
+                      <select id="export-preset">
+                        <option value="copy">copy — remux streams, no re-encode</option>
+                        <option value="mp4-h264-aac">mp4-h264-aac — H.264 video + AAC audio</option>
+                        <option value="webm-vp9-opus">webm-vp9-opus — VP9 video + Opus audio</option>
+                      </select>
+                    </label>
+                    <label class="export-field export-field-sm" for="export-start">
+                      <span>Start (s, optional)</span>
+                      <input id="export-start" type="number" min="0" step="0.01" inputmode="decimal" placeholder="0">
+                    </label>
+                    <label class="export-field export-field-sm" for="export-end">
+                      <span>End (s, optional)</span>
+                      <input id="export-end" type="number" min="0" step="0.01" inputmode="decimal" placeholder="duration">
+                    </label>
+                  </div>
+                  <p class="export-args-preview" id="export-args-preview">Select a document to preview the FFmpeg arguments.</p>
+                </div>
                 <div class="export-rows" id="export-rows"></div>
+                <div class="banner is-error" id="export-error" role="alert" hidden></div>
                 <footer class="beat-actions">
-                  <button type="button" class="btn btn-ghost btn-sm" disabled title="Export is not available in this build">Cancel</button>
-                  <button type="button" class="btn btn-primary btn-sm" disabled title="Export is not available in this build">Export</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="export-cancel">Reset</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="export-run">Export</button>
                 </footer>
               </div>
               <div class="export-beat-arrow" aria-hidden="true">→</div>
-              <div class="export-beat is-disabled" id="export-beat-progress">
-                <header class="beat-head"><span class="beat-num">2</span><h4>Export Progress</h4><span class="badge-planned">Disabled</span></header>
-                <div class="export-jobs-empty"><b>No export jobs.</b><span>The export pipeline is not built in this build; job rows, progress bars, Cancel and Reveal will appear here.</span></div>
+              <div class="export-beat" id="export-beat-progress">
+                <header class="beat-head"><span class="beat-num">2</span><h4>Export Progress</h4><span class="card-tag" id="export-job-count">No jobs</span></header>
+                <div class="export-jobs" id="export-jobs">
+                  <div class="export-jobs-empty"><b>No export jobs.</b><span>Started jobs appear here with their output path, size or error.</span></div>
+                </div>
                 <footer class="beat-actions">
-                  <button type="button" class="btn btn-ghost btn-sm" disabled title="Export is not available in this build">Clear</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="export-clear">Clear</button>
                 </footer>
               </div>
             </div>
@@ -508,6 +532,49 @@
       </section>
     </div>
   </main>
+
+  <!-- Preferences: stored in browser localStorage (opensight.preferences) -->
+  <dialog class="dialog" id="pref-dialog" aria-labelledby="pref-title">
+    <form method="dialog" class="dialog-form" id="pref-form" autocomplete="off">
+      <header class="dialog-head">
+        <h3 id="pref-title">Preferences</h3>
+        <p>Stored only in this browser (<code>localStorage</code>) and applied to playback defaults, the stage overlays and export defaults.</p>
+      </header>
+      <fieldset class="pref-group">
+        <legend>Playback defaults</legend>
+        <label class="pref-row pref-check"><input type="checkbox" id="pref-loop"><span>Loop playback by default</span></label>
+        <label class="pref-row"><span>Playback speed</span>
+          <select id="pref-speed">
+            <option value="0.25">0.25×</option>
+            <option value="0.5">0.5×</option>
+            <option value="0.75">0.75×</option>
+            <option value="1">1× (normal)</option>
+            <option value="1.25">1.25×</option>
+            <option value="1.5">1.5×</option>
+            <option value="2">2×</option>
+          </select>
+        </label>
+        <label class="pref-row pref-check"><input type="checkbox" id="pref-overlays"><span>Show stage overlay badges by default</span></label>
+      </fieldset>
+      <fieldset class="pref-group">
+        <legend>Export defaults</legend>
+        <label class="pref-row"><span>Default preset</span>
+          <select id="pref-export-preset">
+            <option value="copy">copy — remux streams, no re-encode</option>
+            <option value="mp4-h264-aac">mp4-h264-aac — H.264 + AAC</option>
+            <option value="webm-vp9-opus">webm-vp9-opus — VP9 + Opus</option>
+          </select>
+        </label>
+        <label class="pref-row"><span>Default output directory</span>
+          <input type="text" id="pref-export-dir" placeholder="Same folder as the source file" spellcheck="false" autocomplete="off">
+        </label>
+      </fieldset>
+      <footer class="dialog-actions">
+        <button type="button" class="btn btn-ghost" id="pref-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="pref-save">Save preferences</button>
+      </footer>
+    </form>
+  </dialog>
 
   <!-- Status strip / toast: menu command replies land here. -->
   <footer class="status-strip" id="status-strip" role="status" aria-live="polite" data-kind="info">

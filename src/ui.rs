@@ -12,7 +12,12 @@
 //! * `POST /api/inspect` `{"path": "..."}` — probe + analyse a local file.
 //! * `POST /api/command` `{"command": "..."}` — `Engine::handle_text` replies.
 //! * `POST /api/hdr` `{"transfer": "pq|hlg", "rgb": [r, g, b]}` — tone-map report.
-use std::io::{self, Read, Write};
+//! * `GET /api/media?path=...` — stream local media bytes with Content-Type and
+//!   single-range `Range: bytes=...` support (200 full / 206 partial).
+//! * `GET /api/frame?path=...&t=<secs>` — extract one PNG frame via FFmpeg (422 when
+//!   FFmpeg is unavailable or fails).
+//! * `POST /api/transcode` `{"input","output","args"?}` — run the optional FFmpeg bridge.
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,22 +39,42 @@ pub const PRODUCT: &str = "OpenSight";
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 /// Maximum accepted HTTP request head (request line + headers).
 pub const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// Largest local media file `/api/media` will read/stream (512 MiB).
+pub const MAX_MEDIA_BYTES: u64 = 512 * 1024 * 1024;
 
 const CT_HTML: &str = "text/html; charset=utf-8";
 const CT_JS: &str = "application/javascript; charset=utf-8";
 const CT_CSS: &str = "text/css; charset=utf-8";
 const CT_JSON: &str = "application/json; charset=utf-8";
+const CT_PNG: &str = "image/png";
 
 const SECURITY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\n\
 Referrer-Policy: no-referrer\r\n\
-Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
+Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\r\n";
 
-/// One parsed HTTP request (path without query string).
+/// One parsed HTTP request. `path` is the request target after the method
+/// (path plus optional `?query`; routes split the query themselves).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub method: String,
     pub path: String,
     pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
+}
+
+impl Request {
+    /// Build a request with no body and no extra headers.
+    pub fn new(method: &str, path: &str) -> Self {
+        Self { method: method.to_string(), path: path.to_string(), body: Vec::new(), headers: Vec::new() }
+    }
+
+    /// Case-insensitive header lookup (first matching value wins).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 /// One HTTP response ready to be written on the wire.
@@ -58,11 +83,17 @@ pub struct Response {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    pub headers: Vec<(String, String)>,
 }
 
 impl Response {
     fn new(status: u16, content_type: &'static str, body: Vec<u8>) -> Self {
-        Self { status, content_type, body }
+        Self { status, content_type, body, headers: Vec::new() }
+    }
+
+    fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_string(), value.into()));
+        self
     }
 
     fn json(status: u16, value: Value) -> Self {
@@ -243,7 +274,11 @@ impl UiState {
     /// Route one parsed request to an embedded asset, the API, or the Engine.
     pub fn handle(&mut self, req: &Request) -> Response {
         let method = req.method.to_ascii_uppercase();
-        match req.path.as_str() {
+        let (route, query) = match req.path.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (req.path.as_str(), ""),
+        };
+        match route {
             "/" => match method.as_str() {
                 "GET" => Response::new(200, CT_HTML, INDEX_HTML.as_bytes().to_vec()),
                 _ => method_not_allowed("GET"),
@@ -276,7 +311,110 @@ impl UiState {
                 "POST" => Self::api_transcode(&req.body),
                 _ => method_not_allowed("POST"),
             },
+            "/api/media" => match method.as_str() {
+                "GET" => Self::api_media(query, req.header("range")),
+                _ => method_not_allowed("GET"),
+            },
+            "/api/frame" => match method.as_str() {
+                "GET" => Self::api_frame(query),
+                _ => method_not_allowed("GET"),
+            },
             other => Response::error(404, format!("not found: {other}")),
+        }
+    }
+
+    /// `GET /api/media?path=<file>` — serve local media bytes with Content-Type and
+    /// single-range `Range: bytes=start-end` support (200 full, 206 partial).
+    fn api_media(query: &str, range: Option<&str>) -> Response {
+        let params = parse_query(query);
+        let Some((_, raw_path)) = params.iter().find(|(k, _)| k == "path") else {
+            return Response::error(400, "missing \"path\" query parameter");
+        };
+        let path = raw_path.trim();
+        if path.is_empty() {
+            return Response::error(400, "path must not be empty");
+        }
+        if path.contains('\0') {
+            return Response::error(400, "path must not contain NUL bytes");
+        }
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) => return Response::error(404, format!("cannot read {path}: {e}")),
+        };
+        if !meta.is_file() {
+            return Response::error(404, format!("not a file: {path}"));
+        }
+        let total = meta.len();
+        if total > MAX_MEDIA_BYTES {
+            return Response::error(413, format!("media file exceeds {MAX_MEDIA_BYTES} bytes"));
+        }
+        let content_type = media_content_type(path);
+        let Some(range_spec) = range.map(str::trim).filter(|r| !r.is_empty()) else {
+            return match std::fs::read(path) {
+                Ok(body) => Response::new(200, content_type, body).with_header("Accept-Ranges", "bytes"),
+                Err(e) => Response::error(404, format!("cannot read {path}: {e}")),
+            };
+        };
+        let Some((start, end)) = parse_range(range_spec, total) else {
+            return Response::error(416, format!("range not satisfiable: {range_spec}"))
+                .with_header("Content-Range", format!("bytes */{total}"));
+        };
+        let len = (end - start + 1) as usize;
+        let mut file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) => return Response::error(404, format!("cannot read {path}: {e}")),
+        };
+        if let Err(e) = file.seek(SeekFrom::Start(start)) {
+            return Response::error(500, format!("cannot seek {path}: {e}"));
+        }
+        let mut body = vec![0u8; len];
+        if let Err(e) = file.read_exact(&mut body) {
+            return Response::error(500, format!("cannot read range from {path}: {e}"));
+        }
+        Response::new(206, content_type, body)
+            .with_header("Accept-Ranges", "bytes")
+            .with_header("Content-Range", format!("bytes {start}-{end}/{total}"))
+    }
+
+    /// `GET /api/frame?path=<file>&t=<secs>` — extract one PNG frame via FFmpeg.
+    fn api_frame(query: &str) -> Response {
+        let result = (|| -> Result<Response, ApiError> {
+            let params = parse_query(query);
+            let path = params
+                .iter()
+                .find(|(k, _)| k == "path")
+                .map(|(_, v)| v.as_str())
+                .ok_or_else(|| ApiError::bad_request("missing \"path\" query parameter"))?
+                .trim();
+            if path.is_empty() {
+                return Err(ApiError::bad_request("path must not be empty"));
+            }
+            if path.contains('\0') {
+                return Err(ApiError::bad_request("path must not contain NUL bytes"));
+            }
+            let t = match params.iter().find(|(k, _)| k == "t") {
+                None => 0.0,
+                Some((_, raw)) => {
+                    let raw = raw.trim();
+                    let v: f64 = raw
+                        .parse()
+                        .map_err(|_| ApiError::bad_request("\"t\" must be a number of seconds"))?;
+                    if !v.is_finite() || v < 0.0 {
+                        return Err(ApiError::bad_request("\"t\" must be a finite non-negative number"));
+                    }
+                    v
+                }
+            };
+            if !std::path::Path::new(path).is_file() {
+                return Err(ApiError::new(404, format!("input file not found: {path}")));
+            }
+            let png = crate::ffmpeg::extract_frame_png(path, t)
+                .map_err(|e| ApiError::new(422, e))?;
+            Ok(Response::new(200, CT_PNG, png).with_header("Content-Disposition", "inline"))
+        })();
+        match result {
+            Ok(resp) => resp,
+            Err(e) => Response::error(e.status, e.message),
         }
     }
 
@@ -377,7 +515,8 @@ impl UiState {
             }
             crate::ffmpeg::transcode(input, output, &args)
                 .map_err(|e| ApiError::new(422, e))?;
-            Ok(json!({"kind": "transcoded", "input": input, "output": output, "args": args}))
+            let size = std::fs::metadata(output).ok().map(|m| m.len());
+            Ok(json!({"kind": "transcoded", "input": input, "output": output, "args": args, "size": size}))
         })();
         api_result(result)
     }
@@ -406,6 +545,122 @@ fn api_result(result: Result<Value, ApiError>) -> Response {
 
 fn method_not_allowed(allow: &str) -> Response {
     Response::error(405, format!("method not allowed; use {allow}"))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode a `application/x-www-form-urlencoded` component (`%XX` and `+`).
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => match (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                (Some(hi), Some(lo)) => {
+                    out.push(hi * 16 + lo);
+                    i += 3;
+                }
+                _ => {
+                    out.push(b'%');
+                    i += 1;
+                }
+            },
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+            None => (percent_decode(pair), String::new()),
+        })
+        .collect()
+}
+
+/// Content-Type for a local media path, by extension (octet-stream fallback).
+fn media_content_type(path: &str) -> &'static str {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "ts" | "m2ts" | "mts" => "video/mp2t",
+        "ogv" => "video/ogg",
+        "mpg" | "mpeg" => "video/mpeg",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Parse a single `bytes=` range against `total`; `None` when unsatisfiable or malformed.
+fn parse_range(spec: &str, total: u64) -> Option<(u64, u64)> {
+    if total == 0 {
+        return None;
+    }
+    let rest = spec.strip_prefix("bytes=")?;
+    if rest.contains(',') {
+        return None;
+    }
+    let (a, b) = rest.split_once('-')?;
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() {
+        let suffix: u64 = b.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        return Some((total.saturating_sub(suffix), total - 1));
+    }
+    let start: u64 = a.parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if b.is_empty() {
+        total - 1
+    } else {
+        b.parse::<u64>().ok()?.min(total - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
 }
 
 fn parse_json_object(body: &[u8]) -> Result<Value, ApiError> {
@@ -461,12 +716,17 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError> {
         return Err(HttpError::BadRequest("malformed request line".into()));
     }
     let mut content_length: Option<usize> = None;
+    let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
         let name = name.trim();
         let value = value.trim();
+        if name.is_empty() {
+            continue;
+        }
+        headers.push((name.to_string(), value.to_string()));
         if name.eq_ignore_ascii_case("content-length") {
             let len: usize = value
                 .parse()
@@ -495,17 +755,24 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError> {
         }
         body.extend_from_slice(&tmp[..n]);
     }
-    let path = target.split(|c| c == '?' || c == '#').next().unwrap_or(target).to_string();
-    Ok(Request { method: method.to_ascii_uppercase(), path, body })
+    // Keep the target (path + optional query) intact; `handle` splits the query.
+    Ok(Request {
+        method: method.to_ascii_uppercase(),
+        path: target.to_string(),
+        body,
+        headers,
+    })
 }
 
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        206 => "Partial Content",
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        416 => "Range Not Satisfiable",
         422 => "Unprocessable Entity",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -514,12 +781,20 @@ fn reason_phrase(status: u16) -> &'static str {
 }
 
 fn write_response(stream: &mut TcpStream, resp: &Response) -> io::Result<()> {
+    let mut extra = String::new();
+    for (name, value) in &resp.headers {
+        extra.push_str(name);
+        extra.push_str(": ");
+        extra.push_str(value);
+        extra.push_str("\r\n");
+    }
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n{}{}",
         resp.status,
         reason_phrase(resp.status),
         resp.content_type,
         resp.body.len(),
+        extra,
         SECURITY_HEADERS
     );
     let mut out = Vec::with_capacity(head.len() + 2 + resp.body.len());

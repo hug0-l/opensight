@@ -7,8 +7,11 @@
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
+
+static FRAME_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// ffmpeg binary (override with `OPENSIGHT_FFMPEG`).
 pub fn ffmpeg_bin() -> PathBuf {
@@ -82,6 +85,35 @@ pub fn extract_frame(input: &str, output: &str, at_secs: f64) -> Result<(), Stri
         return Err(format!("ffmpeg failed: {}", err.trim()));
     }
     Ok(())
+}
+
+/// Extract one video frame at `at_secs` and return the PNG bytes. Uses a unique
+/// temporary file that is always removed before returning.
+pub fn extract_frame_png(input: &str, at_secs: f64) -> Result<Vec<u8>, String> {
+    if !at_secs.is_finite() || at_secs < 0.0 {
+        return Err("frame time must be a finite non-negative number of seconds".into());
+    }
+    let seq = FRAME_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp = std::env::temp_dir();
+    tmp.push(format!("opensight_frame_{}_{}_{}.png", std::process::id(), seq, stamp));
+    let tmp_str = tmp
+        .to_str()
+        .ok_or_else(|| "temporary frame path is not valid UTF-8".to_string())?;
+    let extracted = extract_frame(input, tmp_str, at_secs);
+    let result = match extracted {
+        Ok(()) => std::fs::read(&tmp).map_err(|e| format!("cannot read extracted frame: {e}")),
+        Err(e) => Err(e),
+    };
+    let _ = std::fs::remove_file(&tmp);
+    let bytes = result?;
+    if bytes.is_empty() {
+        return Err("ffmpeg produced an empty frame".into());
+    }
+    Ok(bytes)
 }
 
 /// Transcode / remux `input` to `output` with caller-supplied extra ffmpeg arguments.
@@ -182,6 +214,9 @@ mod tests {
         extract_frame(src.to_str().unwrap(), png.to_str().unwrap(), 0.1).expect("extract frame");
         let meta = fs::metadata(&png).unwrap();
         assert!(meta.len() > 0);
+        let bytes = extract_frame_png(src.to_str().unwrap(), 0.1).expect("extract frame bytes");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "frame bytes must be PNG");
+        assert!(extract_frame_png(src.to_str().unwrap(), -1.0).is_err());
         // ffprobe sees the generated clip
         let probe = probe_json(src.to_str().unwrap()).unwrap();
         assert!(!probe["streams"].as_array().unwrap().is_empty());

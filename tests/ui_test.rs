@@ -13,11 +13,28 @@ use opensight_engine::ui::{self, Request, Response, UiState, APP_JS, INDEX_HTML,
 use serde_json::{json, Value};
 
 fn get(path: &str) -> Request {
-    Request { method: "GET".into(), path: path.into(), body: Vec::new() }
+    Request { method: "GET".into(), path: path.into(), body: Vec::new(), headers: Vec::new() }
 }
 
 fn post(path: &str, body: Value) -> Request {
-    Request { method: "POST".into(), path: path.into(), body: serde_json::to_vec(&body).unwrap() }
+    Request {
+        method: "POST".into(),
+        path: path.into(),
+        body: serde_json::to_vec(&body).unwrap(),
+        headers: Vec::new(),
+    }
+}
+
+/// Percent-encode a local path for use in a query string.
+fn query_path(path: &str) -> String {
+    let mut out = String::new();
+    for b in path.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 fn body_json(resp: &Response) -> Value {
@@ -167,7 +184,7 @@ fn unknown_routes_and_wrong_methods_return_json_errors() {
         get("/api/hdr"),
         post("/", json!({})),
         post("/ui/app.js", json!({})),
-        Request { method: "PUT".into(), path: "/api/state".into(), body: Vec::new() },
+        Request { method: "PUT".into(), path: "/api/state".into(), body: Vec::new(), headers: Vec::new() },
     ] {
         let resp = state.handle(&req);
         assert_eq!(resp.status, 405, "{} {}", req.method, req.path);
@@ -260,7 +277,7 @@ fn hdr_route_rejects_bad_bodies_with_json_errors() {
     }
 
     for raw in [&b""[..], &b"{not json"[..], &b"[1,2,3]"[..], &b"\"text\""[..]] {
-        let req = Request { method: "POST".into(), path: "/api/hdr".into(), body: raw.to_vec() };
+        let req = Request { method: "POST".into(), path: "/api/hdr".into(), body: raw.to_vec(), headers: Vec::new() };
         let resp = state.handle(&req);
         assert_eq!(resp.status, 400, "raw body {:?}", String::from_utf8_lossy(raw));
         assert!(body_json(&resp)["error"].is_string());
@@ -373,7 +390,7 @@ fn inspect_route_guards_paths_and_malformed_media() {
     assert_eq!(s["document_open"], false);
 
     for raw in [&b""[..], &b"{"[..], &b"[]"[..]] {
-        let req = Request { method: "POST".into(), path: "/api/inspect".into(), body: raw.to_vec() };
+        let req = Request { method: "POST".into(), path: "/api/inspect".into(), body: raw.to_vec(), headers: Vec::new() };
         assert_eq!(state.handle(&req).status, 400);
     }
     let _ = std::fs::remove_file(&not_media);
@@ -487,6 +504,7 @@ fn tcp_roundtrip_serves_assets_api_and_rejects_oversized_bodies() {
     assert_eq!(headers["content-length"].parse::<usize>().unwrap(), body.len());
     assert_eq!(headers["connection"], "close");
     assert!(headers["content-security-policy"].contains("default-src 'none'"));
+    assert!(headers["content-security-policy"].contains("media-src 'self'"));
     let html = String::from_utf8_lossy(&body);
     assert!(html.contains("OpenSight") && html.contains("id=\"app\""));
 
@@ -708,7 +726,24 @@ fn layout_contains_menu_spine_inspector_tabs_and_panels() {
             "runnable Engine command {command} missing from MENU_SPINE"
         );
     }
-    assert!(spine.contains("planned: true"), "planned menu items must be marked");
+    // Every menu item is a real command or an implemented client action (no dead "planned" entries).
+    assert!(!spine.contains("planned: true"), "menu items must not be dead planned placeholders");
+    for action in [
+        "preferences",
+        "copy-timecode",
+        "copy-frame-url",
+        "mark-in",
+        "mark-out",
+        "clear-marks",
+        "stop-playback",
+        "mute-toggle",
+        "volume-up",
+        "volume-down",
+        "shortcuts",
+    ] {
+        assert!(spine.contains(&format!("action: '{action}'")), "menu action {action} missing from MENU_SPINE");
+    }
+    assert!(INDEX_HTML.contains("data-action=\"export-frame\"") && INDEX_HTML.contains("data-action=\"export-inspector\""));
 
     // Inspector: 6 tabs + Inspect/Edit toggle in the static HTML.
     for (slug, label) in [
@@ -922,5 +957,276 @@ fn transcode_route_validates_and_runs_when_ffmpeg_available() {
     let b = body_json(&resp);
     assert_eq!(b["kind"], "transcoded");
     assert!(std::fs::metadata(&dst).unwrap().len() > 0);
+    assert_eq!(b["size"].as_u64().unwrap(), std::fs::metadata(&dst).unwrap().len());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// /api/media, /api/frame and real GUI wiring
+// ---------------------------------------------------------------------------
+
+#[test]
+fn media_route_serves_bytes_content_type_and_range() {
+    let bytes: Vec<u8> = (0..64u8).collect();
+    let mp4 = temp_file("media", "mp4", &bytes);
+    let encoded = query_path(mp4.to_str().unwrap());
+    let mut state = UiState::new();
+
+    // Full read: 200 + Content-Type + Accept-Ranges.
+    let resp = state.handle(&get(&format!("/api/media?path={encoded}")));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    assert_eq!(resp.content_type, "video/mp4");
+    assert_eq!(resp.body, bytes);
+    assert!(resp.headers.iter().any(|(k, v)| k == "Accept-Ranges" && v == "bytes"));
+
+    // Range read: 206 + Content-Range + exact slice.
+    let range_req = Request {
+        method: "GET".into(),
+        path: format!("/api/media?path={encoded}"),
+        body: Vec::new(),
+        headers: vec![("Range".into(), "bytes=2-5".into())],
+    };
+    let resp = state.handle(&range_req);
+    assert_eq!(resp.status, 206, "{}", body_text(&resp));
+    assert_eq!(resp.content_type, "video/mp4");
+    assert_eq!(resp.body, bytes[2..=5]);
+    assert!(resp.headers.iter().any(|(k, v)| k == "Content-Range" && v == "bytes 2-5/64"));
+    assert!(resp.headers.iter().any(|(k, v)| k == "Accept-Ranges" && v == "bytes"));
+
+    // Open-ended and suffix ranges.
+    let open = Request {
+        method: "GET".into(),
+        path: format!("/api/media?path={encoded}"),
+        body: Vec::new(),
+        headers: vec![("range".into(), "bytes=60-".into())],
+    };
+    let resp = state.handle(&open);
+    assert_eq!(resp.status, 206);
+    assert_eq!(resp.body, bytes[60..64]);
+    assert!(resp.headers.iter().any(|(k, v)| k == "Content-Range" && v == "bytes 60-63/64"));
+
+    let suffix = Request {
+        method: "GET".into(),
+        path: format!("/api/media?path={encoded}"),
+        body: Vec::new(),
+        headers: vec![("Range".into(), "bytes=-3".into())],
+    };
+    let resp = state.handle(&suffix);
+    assert_eq!(resp.status, 206);
+    assert_eq!(resp.body, bytes[61..64]);
+    assert!(resp.headers.iter().any(|(k, v)| k == "Content-Range" && v == "bytes 61-63/64"));
+
+    // Unsatisfiable range: 416 with total size and JSON error.
+    let bad = Request {
+        method: "GET".into(),
+        path: format!("/api/media?path={encoded}"),
+        body: Vec::new(),
+        headers: vec![("Range".into(), "bytes=100-200".into())],
+    };
+    let resp = state.handle(&bad);
+    assert_eq!(resp.status, 416);
+    assert!(resp.content_type.starts_with("application/json"));
+    assert!(body_json(&resp)["error"].is_string());
+    assert!(resp.headers.iter().any(|(k, v)| k == "Content-Range" && v == "bytes */64"));
+
+    // Content-Type mapping by extension.
+    let wav = temp_file("media_ct", "wav", &sample_wav());
+    let resp = state.handle(&get(&format!("/api/media?path={}", query_path(wav.to_str().unwrap()))));
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.content_type, "audio/wav");
+    assert_eq!(resp.body, sample_wav());
+    let png = temp_file("media_ct", "png", b"\x89PNG\r\n\x1a\n");
+    let resp = state.handle(&get(&format!("/api/media?path={}", query_path(png.to_str().unwrap()))));
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.content_type, "image/png");
+    let bin = temp_file("media_ct", "bin", b"abc");
+    let resp = state.handle(&get(&format!("/api/media?path={}", query_path(bin.to_str().unwrap()))));
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.content_type, "application/octet-stream");
+
+    // Errors: missing parameter, empty path, missing file, directory, wrong method.
+    let resp = state.handle(&get("/api/media"));
+    assert_eq!(resp.status, 400);
+    assert!(body_json(&resp)["error"].is_string());
+    let resp = state.handle(&get("/api/media?path="));
+    assert_eq!(resp.status, 400);
+    let resp = state.handle(&get(&format!("/api/media?path={}", query_path("C:/definitely/not/here/opensight_media_missing.mp4"))));
+    assert_eq!(resp.status, 404);
+    assert!(body_json(&resp)["error"].as_str().unwrap().contains("cannot read"));
+    let resp = state.handle(&post("/api/media", json!({})));
+    assert_eq!(resp.status, 405);
+
+    let _ = std::fs::remove_file(&mp4);
+    let _ = std::fs::remove_file(&wav);
+    let _ = std::fs::remove_file(&png);
+    let _ = std::fs::remove_file(&bin);
+}
+
+#[test]
+fn tcp_roundtrip_serves_media_with_range_header() {
+    let bytes: Vec<u8> = (0..32u8).collect();
+    let mp4 = temp_file("media_tcp", "webm", &bytes);
+    let encoded = query_path(mp4.to_str().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(Mutex::new(UiState::new()));
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming().take(1) {
+            let mut stream = stream.unwrap();
+            ui::handle_stream(&mut stream, &state);
+        }
+    });
+    let raw = format!(
+        "GET /api/media?path={encoded} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=4-9\r\nConnection: close\r\n\r\n"
+    );
+    let (status, headers, body) = tcp_exchange(addr, raw.as_bytes());
+    assert_eq!(status, 206);
+    assert_eq!(headers["content-type"], "video/webm");
+    assert_eq!(headers["accept-ranges"], "bytes");
+    assert_eq!(headers["content-range"], "bytes 4-9/32");
+    assert_eq!(headers["content-length"], "6");
+    assert_eq!(body, bytes[4..=9]);
+    server.join().unwrap();
+    let _ = std::fs::remove_file(&mp4);
+}
+
+#[test]
+fn frame_route_validates_and_extracts_png_when_ffmpeg_available() {
+    let mut state = UiState::new();
+
+    // Validation without spawning ffmpeg.
+    let resp = state.handle(&get("/api/frame"));
+    assert_eq!(resp.status, 400);
+    assert!(body_json(&resp)["error"].is_string());
+    let resp = state.handle(&get("/api/frame?path="));
+    assert_eq!(resp.status, 400);
+    let resp = state.handle(&get(&format!("/api/frame?path={}", query_path("C:/definitely/not/here/opensight_frame_missing.mp4"))));
+    assert_eq!(resp.status, 404);
+    let wav = temp_file("frame_bad", "wav", &sample_wav());
+    let wav_q = query_path(wav.to_str().unwrap());
+    for bad_t in ["-1", "abc", "NaN", "inf"] {
+        let resp = state.handle(&get(&format!("/api/frame?path={wav_q}&t={bad_t}")));
+        assert_eq!(resp.status, 400, "t={bad_t}");
+        assert!(body_json(&resp)["error"].is_string());
+    }
+    assert_eq!(state.handle(&post("/api/frame", json!({}))).status, 405);
+    let _ = std::fs::remove_file(&wav);
+
+    let cap = opensight_engine::ffmpeg::capability();
+    if cap["available"] != true {
+        eprintln!("skipping frame extraction: ffmpeg/ffprobe not available");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("opensight_ui_frame_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("src.mp4");
+    let status = Command::new(opensight_engine::ffmpeg::ffmpeg_bin())
+        .args([
+            "-y", "-v", "error", "-f", "lavfi", "-i",
+            "testsrc=duration=0.4:size=64x48:rate=10", "-pix_fmt", "yuv420p", "-c:v", "mpeg4",
+        ])
+        .arg(&src)
+        .status()
+        .expect("spawn ffmpeg");
+    assert!(status.success(), "ffmpeg lavfi clip generation failed");
+
+    let resp = state.handle(&get(&format!("/api/frame?path={}&t=0.1", query_path(src.to_str().unwrap()))));
+    assert_eq!(resp.status, 200, "{}", body_text(&resp));
+    assert_eq!(resp.content_type, "image/png");
+    assert!(resp.body.starts_with(b"\x89PNG\r\n\x1a\n"), "frame response must be PNG");
+    assert!(resp.body.len() > 8);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ui_assets_wire_real_player_scopes_meters_export_and_preferences() {
+    // Stage media element usage.
+    assert!(APP_JS.contains("/api/media?path=${encodeURIComponent(path)}"), "media URL builder missing");
+    assert!(APP_JS.contains("/api/frame?path=${encodeURIComponent(path)}"), "frame URL builder missing");
+    assert!(APP_JS.contains("document.createElement('video')"), "video element creation missing");
+    assert!(APP_JS.contains("video.controls = true"), "video controls must be enabled");
+    assert!(APP_JS.contains("document.createElement('audio')"), "audio element creation missing");
+    assert!(APP_JS.contains("audio.controls = true"), "audio controls must be enabled");
+    assert!(APP_JS.contains("document.createElement('img')"), "image element creation missing");
+    assert!(INDEX_HTML.contains("id=\"stage-media\""), "stage media host missing");
+
+    // Transport wired to the real media element.
+    for needle in [
+        "currentTime",
+        "playbackRate",
+        "el.loop = true",
+        "element.loop",
+        "el.play()",
+        "el.pause()",
+        "stepFrames(",
+        "seekTo(",
+        "formatTimecode(",
+        "scrubber.addEventListener('input'",
+    ] {
+        assert!(APP_JS.contains(needle), "transport wiring missing: {needle}");
+    }
+
+    // WebAudio analyser graph, meters canvas and scopes canvases.
+    for needle in [
+        "createMediaElementSource",
+        "createAnalyser",
+        "createChannelSplitter",
+        "getFloatTimeDomainData",
+        "drawMeters(",
+        "drawScopes(",
+        "drawFrameLuma(",
+        "drawFrameVector(",
+        "drawFrameParade(",
+        "captureFramePixels(",
+        "drawImage(",
+        "getImageData(",
+    ] {
+        assert!(APP_JS.contains(needle), "live monitor wiring missing: {needle}");
+    }
+    for id in ["meters-canvas", "scope-luma", "scope-vector", "scope-parade"] {
+        assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "canvas {id} missing from HTML");
+    }
+    assert!(!STYLE_CSS.contains("PLACEHOLDER"), "placeholder scope styling must be removed");
+    assert!(!INDEX_HTML.contains("badge-planned"), "planned badges must be removed from HTML");
+    assert!(!INDEX_HTML.contains("not built in this build"), "dead 'not built' copy must be removed");
+
+    // Export form + FFmpeg bridge args + Preferences dialog.
+    for needle in [
+        "/api/transcode",
+        "buildExportArgs(",
+        "mp4-h264-aac",
+        "webm-vp9-opus",
+        "libx264",
+        "libvpx-vp9",
+        "libopus",
+        "exportJobs",
+        "Saved ${formatBytes(job.size)}",
+        "opensight.preferences",
+        "normalizePrefs(",
+        "savePreferencesFromDialog(",
+        "function applyPlaybackPrefs(",
+        "applyPlaybackPrefs(",
+        "pref-dialog",
+    ] {
+        assert!(APP_JS.contains(needle), "export/preferences wiring missing: {needle}");
+    }
+    for id in [
+        "export-output",
+        "export-preset",
+        "export-start",
+        "export-end",
+        "export-run",
+        "export-jobs",
+        "export-clear",
+        "pref-dialog",
+        "pref-loop",
+        "pref-speed",
+        "pref-overlays",
+        "pref-export-preset",
+        "pref-export-dir",
+    ] {
+        assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "form control {id} missing from HTML");
+    }
+    assert!(INDEX_HTML.contains("value=\"mp4-h264-aac\"") && INDEX_HTML.contains("value=\"webm-vp9-opus\""));
 }
