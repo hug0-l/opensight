@@ -3,6 +3,7 @@ pub mod analysis;
 pub mod avi;
 pub mod ebml;
 pub mod engine;
+pub mod ffmpeg;
 pub mod hdr;
 pub mod image;
 pub mod mpegts;

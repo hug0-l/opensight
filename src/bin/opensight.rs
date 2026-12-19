@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use opensight_engine::engine::VERSION;
 use opensight_engine::{
-    analysis::{AnalysisContext, AnalysisEngine}, avi, ebml, hdr, image, mpegts, mp4, uri, wav, ws,
-    Engine,
+    analysis::{AnalysisContext, AnalysisEngine}, avi, ebml, ffmpeg, hdr, image, mpegts, mp4, uri,
+    wav, ws, Engine,
 };
 use serde_json::{json, Value};
 
@@ -175,6 +175,36 @@ fn cmd_hdr(mode: &str, r: &str, g: &str, b: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn cmd_ffprobe(path: &str) -> ExitCode {
+    match ffmpeg::probe_json(path) {
+        Ok(probe) => {
+            let out = json!({ "kind": "ffprobe", "path": path, "probe": probe });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("opensight: {e}");
+            ExitCode::from(6)
+        }
+    }
+}
+
+fn cmd_frame(input: &str, output: &str, at_secs: f64) -> ExitCode {
+    match ffmpeg::extract_frame(input, output, at_secs) {
+        Ok(()) => {
+            println!(
+                "{}",
+                json!({"kind": "frame extracted", "input": input, "output": output, "at_secs": at_secs})
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("opensight: {e}");
+            ExitCode::from(6)
+        }
+    }
+}
+
 fn cmd_engine(open: Option<String>) -> ExitCode {
     let mut eng = Engine::new();
     if let Some(p) = open {
@@ -252,6 +282,8 @@ fn usage() {
     eprintln!("  opensight analyze <file>                 run analysis providers and print findings JSON");
     eprintln!("  opensight uri <uri>                      parse switch:// / switch-license:// URI as JSON");
     eprintln!("  opensight hdr <pq|hlg> <r> <g> <b>       tone-map encoded RGB (0..1) to SDR BT.709 as JSON");
+    eprintln!("  opensight ffprobe <file>                 ffprobe JSON bridge (optional FFmpeg install)");
+    eprintln!("  opensight frame <in> <out.png> [at_secs] extract one frame via the FFmpeg bridge");
     eprintln!("  opensight engine [--open <file>]         line-oriented Engine protocol REPL (stdin)");
     eprintln!("  opensight trim-audio <in> <out> <ms> <ms> trim a PCM WAV to [start,end) (end 0 = EOF)");
     eprintln!("  opensight serve <port> <file>            WebSocket Engine server on 127.0.0.1:<port>");
@@ -288,6 +320,23 @@ fn main() -> ExitCode {
         },
         Some("hdr") => match (args.get(1), args.get(2), args.get(3), args.get(4)) {
             (Some(m), Some(r), Some(g), Some(b)) => cmd_hdr(m, r, g, b),
+            _ => {
+                usage();
+                ExitCode::from(64)
+            }
+        },
+        Some("ffprobe") => match args.get(1) {
+            Some(p) => cmd_ffprobe(p),
+            None => {
+                usage();
+                ExitCode::from(64)
+            }
+        },
+        Some("frame") => match (args.get(1), args.get(2)) {
+            (Some(i), Some(o)) => {
+                let at = args.get(3).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                cmd_frame(i, o, at)
+            }
             _ => {
                 usage();
                 ExitCode::from(64)
